@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use ReproPack, please cite it as below."
+title: "ReproPack: one-command reproducible research packages"
+abstract: >-
+  ReproPack is an open-source CLI that captures a research project into a single
+  self-contained .rpk package (frozen Docker/Apptainer environment, dependency
+  lockfile, ordered steps, W3C PROV provenance and file hashes) and reproduces
+  and verifies it with one command.
+type: software
+authors:
+  - given-names: Adolfo
+    family-names: Laviana
+    # orcid: "https://orcid.org/0000-0000-0000-0000"  # TODO: add your ORCID
+version: "0.1.1"
+date-released: "2026-06-09"
+license: MIT
+repository-code: "https://github.com/AdolfoLoraDev/repropack"
+url: "https://github.com/AdolfoLoraDev/repropack"
+keywords:
+  - reproducibility
+  - research software
+  - provenance
+  - docker
+  - scientific-computing

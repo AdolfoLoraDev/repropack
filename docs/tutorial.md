@@ -16,7 +16,7 @@ pip install repropack
 Or in development mode:
 
 ```bash
-git clone https://github.com/tu-org/repropack.git
+git clone https://github.com/AdolfoLoraDev/repropack.git
 cd repropack
 pip install -e ".[dev]"
 ```
