@@ -6,35 +6,84 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pre-commit
+      - run: pre-commit run --all-files
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-
-      - name: Run pre-commit hooks
-        run: |
-          pre-commit run --all-files
-
-      - name: Run tests
-        run: |
-          pytest -v --cov=src/repropack --cov-report=xml
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@v3
+      - run: pip install -e ".[dev]" uv
+      - name: Unit tests (100% line coverage enforced)
+        run: pytest --cov-fail-under=100
+      - uses: codecov/codecov-action@v7
         with:
           files: ./coverage.xml
+
+  containers:
+    # Mocked tests cannot prove that a package reproduces: build and run it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, apptainer]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Apptainer
+        if: matrix.runtime == 'apptainer'
+        run: |
+          sudo add-apt-repository -y ppa:apptainer/ppa
+          sudo apt-get update
+          sudo apt-get install -y apptainer
+      - run: pip install -e ".[dev]" uv
+      - run: pipx install conda-lock
+      - name: The runtime works (otherwise the tests would just be skipped)
+        run: ${{ matrix.runtime }} version
+      - run: pytest -m ${{ matrix.runtime }} -v -rs --no-cov
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - name: The wheel works with its declared dependencies only
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          /tmp/clean/bin/repropack capture -p examples/python-ml -o /tmp/ml.rpk --record
+          /tmp/clean/bin/repropack run /tmp/ml.rpk --lite --strict
