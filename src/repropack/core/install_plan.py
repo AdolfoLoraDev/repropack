@@ -161,13 +161,18 @@ def _julia_block(env: EnvironmentSpec, dest: Callable[[str], str]) -> InstallBlo
     if not _provides_julia(env.base_image):
         version = env.julia_version or DEFAULT_JULIA_VERSION
         minor = version.rsplit(".", 1)[0]
+        # glibc >= 2.41 (Debian 13) refuses to load a library shipped with Julia
+        # before 1.10.9 and 1.11.4. A patchelf too old to know the option comes
+        # with a glibc that does not need the fix, hence the "|| true".
+        openlibm = f"/opt/julia-{version}/lib/julia/libopenlibm.so"
         commands += [
-            _apt("curl", "ca-certificates"),
+            _apt("curl", "ca-certificates", "patchelf"),
             'case "$(uname -m)" in aarch64) d=aarch64;; *) d=x64;; esac; '
             'curl -fsSL "https://julialang-s3.julialang.org/bin/linux/$d/'
             f'{minor}/julia-{version}-linux-$(uname -m).tar.gz" '
             "-o /tmp/julia.tar.gz && tar -xzf /tmp/julia.tar.gz -C /opt && "
             "rm /tmp/julia.tar.gz && "
+            f"(patchelf --clear-execstack {openlibm} || true) && "
             f"ln -s /opt/julia-{version}/bin/julia /usr/local/bin/julia",
         ]
     project = dest(env.julia_project)

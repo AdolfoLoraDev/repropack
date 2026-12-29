@@ -45,6 +45,8 @@ did not hold outside the mocked test suite.
   with capitals or spaces, and for Julia projects without `Manifest.toml`.
 - Containers could not write results on Linux; R libraries were hidden by the
   project mount; Conda environments had no `conda`.
+- Julia releases before 1.10.9 and 1.11.4 did not start when installed on
+  current Python images.
 - A `.dockerignore` in the project could hide the lockfile from the build.
 - Apptainer rejected the pinned base image (tag plus digest) and file names with
   spaces or brackets, and exposed the host's home and variables to the steps.

@@ -82,6 +82,8 @@ class TestMultiLangDockerfile:
         )
         dockerfile = generate_dockerfile(env)
         assert "julia" in dockerfile
+        # Old Julia releases do not start with a recent glibc otherwise.
+        assert "patchelf --clear-execstack /opt/julia-1.10.4/" in dockerfile
         assert "Pkg.instantiate()" in dockerfile
         assert 'COPY ["Project.toml", "/workspace/Project.toml"]' in dockerfile
         assert 'COPY ["Manifest.toml", "/workspace/Manifest.toml"]' in dockerfile
