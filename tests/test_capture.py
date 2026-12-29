@@ -11,12 +11,12 @@ import pytest
 
 from repropack.core.capture import (
     CaptureOrchestrator,
-    _file_hash,
     _parse_makefile_targets,
     capture_project,
 )
 from repropack.core.docker_generator import generate_dockerfile, get_base_image_digest
 from repropack.core.manifest import (
+    FORMAT_VERSION,
     EnvironmentSpec,
     Metadata,
     ReproPackManifest,
@@ -24,7 +24,9 @@ from repropack.core.manifest import (
     StepType,
 )
 from repropack.core.provenance import ProvenanceGraph
-from repropack.utils.environment import detect_env_type, list_project_files
+from repropack.utils.environment import detect_env_type
+from repropack.utils.files import sha256_file
+from repropack.utils.ignore import list_project_files
 
 # =====================================================================
 # Helpers
@@ -291,12 +293,12 @@ class TestSnapshotManifest:
             yaml_text = zf.read("repropack.yml").decode("utf-8")
 
         assert "repropack_version:" in yaml_text
-        assert "0.1.1" in yaml_text
+        assert FORMAT_VERSION in yaml_text
         assert "metadata:" in yaml_text
         assert "name: basic_project" in yaml_text
         assert "environment:" in yaml_text
         assert "base_image:" in yaml_text
-        assert "python:3.11-slim@sha256:" in yaml_text
+        assert "-slim@sha256:" in yaml_text
         assert "steps:" in yaml_text
 
     def test_dockerfile_snapshot(self, tmp_path: Path) -> None:
@@ -308,8 +310,8 @@ class TestSnapshotManifest:
         with zipfile.ZipFile(output, "r") as zf:
             dockerfile = zf.read("Dockerfile").decode("utf-8")
 
-        assert "FROM python:3.11-slim@sha256:" in dockerfile
-        assert "DEBIAN_FRONTEND=noninteractive" in dockerfile
+        assert "FROM python:3." in dockerfile
+        assert "PYTHONHASHSEED" in dockerfile
         assert "RUN groupadd -r repro" in dockerfile
         assert (
             'COPY ["requirements.lock", "/workspace/requirements.lock"]' in dockerfile
@@ -472,7 +474,8 @@ class TestDockerGenerator:
         """Filenames with spaces must use JSON-array COPY (regression)."""
         env = EnvironmentSpec(base_image="python:3.11-slim@sha256:abc")
         df = generate_dockerfile(env, project_files=["DKF Derivation.pdf"])
-        assert 'COPY ["DKF Derivation.pdf", "/workspace/DKF Derivation.pdf"]' in df
+        # One COPY for the whole context: immune to spaces and layer limits.
+        assert 'COPY ["./", "/workspace/"]' in df
 
     def test_generate_dockerfile_require_hashes(self) -> None:
         """--require-hashes is emitted only when explicitly requested."""
@@ -535,7 +538,7 @@ class TestCaptureConda:
         lock_path.write_text("name: test_env\n")
 
         # Mock generate_conda_lock to avoid requiring conda binary
-        def _fake_conda_lock(path: Path, out: Path | None = None) -> Path:
+        def _fake_conda_lock(path: Path, out: Path, **kwargs: object) -> Path:
             return lock_path
 
         monkeypatch.setattr(
@@ -577,14 +580,14 @@ class TestCaptureFallbackRequirements:
 
 
 class TestFileHashUtility:
-    """Tests for the standalone _file_hash helper."""
+    """Tests for the standalone sha256_file helper."""
 
     def test_file_hash_matches_sha256(self, tmp_path: Path) -> None:
-        """_file_hash must return the same digest as hashlib.sha256."""
+        """sha256_file must return the same digest as hashlib.sha256."""
         f = tmp_path / "data.txt"
         f.write_text("reproducibility matters")
         expected = hashlib.sha256(f.read_bytes()).hexdigest()
-        assert _file_hash(f) == expected
+        assert sha256_file(f) == expected
 
 
 # =====================================================================
@@ -651,7 +654,7 @@ class TestBaseImageDigest:
         # Prevent network calls by monkeypatching digest resolver
         monkeypatch.setattr(
             "repropack.core.capture.get_base_image_digest",
-            lambda img: f"{img}@sha256:fakedigest",
+            lambda img, *_: f"{img}@sha256:fakedigest",
         )
 
         output = tmp_path / "override.rpk"

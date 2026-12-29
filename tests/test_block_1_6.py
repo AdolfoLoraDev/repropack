@@ -29,7 +29,7 @@ from repropack.core.validate import validate_package
 def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -179,19 +179,11 @@ class TestUserManifest:
         assert "libfoo" in manifest.environment.system_packages
         assert manifest.environment.base_image.startswith("python:3.12-slim@sha256:")
 
-    def test_invalid_user_manifest_falls_back(self, tmp_path: Path) -> None:
+    def test_invalid_user_manifest_is_an_error(self, tmp_path: Path) -> None:
         project = _project(tmp_path)
-        (project / "train.py").write_text("print('t')\n")
         (project / "repropack.yml").write_text("this: : is not : valid yaml: [")
-
-        output = tmp_path / "p.rpk"
-        capture_project(project, output)
-        with zipfile.ZipFile(output, "r") as zf:
-            manifest = ReproPackManifest.from_yaml(
-                zf.read("repropack.yml").decode("utf-8")
-            )
-        # Falls back to inference -> the train step is auto-detected.
-        assert any(s.id == "train" for s in manifest.steps)
+        with pytest.raises(ValueError, match="Invalid repropack.yml"):
+            capture_project(project, tmp_path / "p.rpk")
 
     def test_base_image_override_beats_user(self, tmp_path: Path) -> None:
         project = _project(tmp_path)

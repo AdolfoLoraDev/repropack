@@ -18,7 +18,7 @@ from repropack.core.plugins import (
 def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 

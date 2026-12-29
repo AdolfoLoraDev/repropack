@@ -1,4 +1,7 @@
 # Estimate pi via Monte Carlo and write it to results/pi.txt
+using Random
+
+Random.seed!(1234)  # without a seed the result could never be reproduced
 mkpath("results")
 n = 100_000
 inside = 0

@@ -7,6 +7,8 @@ entities (files, manifests, lockfiles, Dockerfiles, environments).
 
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import re
 from pathlib import Path
@@ -23,7 +25,9 @@ from prov.model import (
     QualifiedName,
 )
 
+from repropack import __version__
 from repropack.core.manifest import ReproPackManifest
+from repropack.utils.files import is_under
 
 NAMESPACE = Namespace("repropack", "http://repropack.org/ns/prov#")
 NS_PREFIX = NAMESPACE.prefix
@@ -48,6 +52,7 @@ class ProvenanceGraph:
         self.doc = ProvDocument()
         self.doc.add_namespace(NAMESPACE)
         self._nx_graph: nx.DiGraph | None = None
+        self._ids: dict[str, str] = {}  # safe id -> original value
 
     @classmethod
     def from_prov_json(cls, data: dict[str, Any]) -> ProvenanceGraph:
@@ -168,7 +173,7 @@ class ProvenanceGraph:
                 hashes (injected into entity attributes).
         """
         # --- Agents -----------------------------------------------------
-        self.add_agent("repropack_system", "ReproPack CLI", version="0.1.0")
+        self.add_agent("repropack_system", "ReproPack CLI", version=__version__)
 
         if manifest.metadata.authors:
             for idx, author in enumerate(manifest.metadata.authors):
@@ -177,6 +182,9 @@ class ProvenanceGraph:
                 if orcid_match:
                     extra_agent["orcid"] = f"https://orcid.org/{orcid_match.group(1)}"
                 self.add_agent(f"author_{idx}", author, **extra_agent)
+                self.doc.wasAttributedTo(
+                    self._qname("manifest"), self._qname(f"author_{idx}")
+                )
 
         # --- Core entities ---------------------------------------------
         self.add_entity(
@@ -240,6 +248,7 @@ class ProvenanceGraph:
             for out in step.outputs:
                 safe_id = self._safe_id(f"output_{step.id}_{out}")
                 self.add_entity(safe_id, out, role=f"output_{step.id}")
+        self._link_inputs(manifest, file_hashes or {})
 
         # --- Activities (steps) -----------------------------------------
         for step in manifest.steps:
@@ -247,7 +256,7 @@ class ProvenanceGraph:
             generated = [
                 self._safe_id(f"output_{step.id}_{out}") for out in step.outputs
             ]
-            was_informed_by = [f"step_{dep}" for dep in step.depends_on]
+            was_informed_by = [self._safe_id(f"step_{dep}") for dep in step.depends_on]
             extra: dict[str, Any] = {}
             if step.language:
                 extra["language"] = step.language
@@ -259,7 +268,7 @@ class ProvenanceGraph:
                 if affected:
                     extra["affected_files"] = ", ".join(affected)
             self.add_activity(
-                f"step_{step.id}",
+                self._safe_id(f"step_{step.id}"),
                 step.id,
                 used=used or None,
                 generated=generated or None,
@@ -271,14 +280,33 @@ class ProvenanceGraph:
                 **extra,
             )
 
+    def _link_inputs(
+        self, manifest: ReproPackManifest, file_hashes: dict[str, str]
+    ) -> None:
+        """Derive each step input from the step output or file it comes from."""
+        for index, step in enumerate(manifest.steps):
+            for inp in step.inputs:
+                origins = [
+                    self._safe_id(f"output_{prev.id}_{out}")
+                    for prev in manifest.steps[:index]
+                    for out in prev.outputs
+                    if is_under(inp, out) or is_under(out, inp)
+                ] or [
+                    self._safe_id(f"file_{rel}")
+                    for rel in file_hashes
+                    if is_under(rel, inp)
+                ]
+                target = self._qname(self._safe_id(f"input_{step.id}_{inp}"))
+                for origin in origins:
+                    self.doc.wasDerivedFrom(target, self._qname(origin))
+
     def _safe_id(self, value: str) -> str:
-        """Convert a path into a PROV-safe identifier."""
-        return (
-            value.replace("/", "_")
-            .replace("\\", "_")
-            .replace(".", "_")
-            .replace("-", "_")
-        )
+        """Convert a path into a unique identifier valid in PROV and Mermaid."""
+        safe = re.sub(r"\W", "_", value, flags=re.ASCII)
+        if self._ids.setdefault(safe, value) != value:
+            # "a-b" and "a_b" must not collapse into the same node.
+            safe = f"{safe}_{hashlib.sha256(value.encode()).hexdigest()[:8]}"
+        return safe
 
     def to_json(self) -> str:
         """Serialize the PROV document to PROV-JSON.
@@ -359,13 +387,14 @@ class ProvenanceGraph:
                         label = str(val)
                         break
 
+            text = label.replace('"', "#quot;").replace("\n", " ")
             node_line = ""
             if isinstance(record, ProvActivity):
-                node_line = f'    {rec_id}["⚙️ {label}"]'
+                node_line = f'    {rec_id}["⚙️ {text}"]'
             elif isinstance(record, ProvEntity):
-                node_line = f'    {rec_id}["📄 {label}"]'
+                node_line = f'    {rec_id}["📄 {text}"]'
             elif isinstance(record, ProvAgent):
-                node_line = f'    {rec_id}["👤 {label}"]'
+                node_line = f'    {rec_id}["👤 {text}"]'
 
             if node_line and rec_id not in nodes:
                 nodes.add(rec_id)
@@ -398,6 +427,16 @@ class ProvenanceGraph:
                         # Communication: informed -> informant
                         if type(record).__name__ == "ProvCommunication":
                             edge = (inf, src)
+                    elif "prov:generatedEntity" in attrs and "prov:usedEntity" in attrs:
+                        edge = (
+                            str(attrs["prov:generatedEntity"]).split(":", 1)[-1],
+                            str(attrs["prov:usedEntity"]).split(":", 1)[-1],
+                        )
+                    elif "prov:entity" in attrs and "prov:agent" in attrs:
+                        edge = (
+                            str(attrs["prov:entity"]).split(":", 1)[-1],
+                            str(attrs["prov:agent"]).split(":", 1)[-1],
+                        )
 
                 if edge:
                     edge_line = f"    {edge[0]} --> {edge[1]}"
@@ -414,9 +453,12 @@ class ProvenanceGraph:
             title: Page title.
 
         Returns:
-            Self-contained HTML string.
+            HTML string (rendering it needs network access to load Mermaid).
         """
-        mermaid_code = self.to_mermaid()
+        # Names come from untrusted packages: escape them. The browser decodes
+        # the entities again before Mermaid reads the diagram source.
+        mermaid_code = html.escape(self.to_mermaid())
+        title = html.escape(title)
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -531,6 +573,18 @@ class ProvenanceGraph:
                         src = str(attrs["prov:informant"]).replace(f"{NS_PREFIX}:", "")
                         if type(record).__name__ == "ProvCommunication":
                             g.add_edge(inf, src, relation="wasInformedBy")
+                    elif "prov:generatedEntity" in attrs and "prov:usedEntity" in attrs:
+                        g.add_edge(
+                            str(attrs["prov:generatedEntity"]).split(":", 1)[-1],
+                            str(attrs["prov:usedEntity"]).split(":", 1)[-1],
+                            relation="wasDerivedFrom",
+                        )
+                    elif "prov:entity" in attrs and "prov:agent" in attrs:
+                        g.add_edge(
+                            str(attrs["prov:entity"]).split(":", 1)[-1],
+                            str(attrs["prov:agent"]).split(":", 1)[-1],
+                            relation="wasAttributedTo",
+                        )
 
         self._nx_graph = g
         return g

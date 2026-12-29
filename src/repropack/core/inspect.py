@@ -6,6 +6,7 @@ import zipfile
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.tree import Tree
@@ -44,8 +45,8 @@ def inspect_package(rpk_path: Path) -> None:
     # --- Header -------------------------------------------------------
     console.print(
         Panel.fit(
-            f"[bold cyan]{manifest.metadata.name}[/bold cyan]\n"
-            f"[dim]{manifest.metadata.description or 'No description'}[/dim]",
+            f"[bold cyan]{escape(manifest.metadata.name)}[/bold cyan]\n"
+            f"[dim]{escape(manifest.metadata.description or 'No description')}[/dim]",
             title=f"📦 {rpk_path.name}",
             border_style="cyan",
         )
@@ -62,7 +63,7 @@ def inspect_package(rpk_path: Path) -> None:
     )
     meta_table.add_row(
         "Authors",
-        ", ".join(manifest.metadata.authors) or "N/A",
+        escape(", ".join(manifest.metadata.authors)) or "N/A",
     )
     if manifest.metadata.git:
         git = manifest.metadata.git
@@ -101,16 +102,16 @@ def inspect_package(rpk_path: Path) -> None:
         if step.type.value == "automatic":
             cmd = step.command or "N/A"
             steps_table.add_row(
-                step.id,
+                escape(step.id),
                 "[green]auto[/green]",
-                cmd,
+                escape(cmd),
             )
         else:
             inst = step.instructions or step.description or "N/A"
             steps_table.add_row(
-                step.id,
+                escape(step.id),
                 "[yellow]manual[/yellow]",
-                inst,
+                escape(inst),
             )
     console.print(steps_table)
 
@@ -120,7 +121,7 @@ def inspect_package(rpk_path: Path) -> None:
         hash_table.add_column("File")
         hash_table.add_column("SHA256", style="dim")
         for rel, h in manifest.file_hashes.items():
-            hash_table.add_row(rel, h[:16] + "...")
+            hash_table.add_row(escape(rel), h[:16] + "...")
         console.print(hash_table)
 
     # --- ZIP contents tree --------------------------------------------
@@ -132,10 +133,10 @@ def inspect_package(rpk_path: Path) -> None:
             # Find existing child or add new
             found = None
             for child in node.children:
-                if getattr(child, "label", None) == part:
+                if getattr(child, "label", None) == escape(part):
                     found = child
                     break
             if found is None:
-                found = node.add(part)
+                found = node.add(escape(part))
             node = found
     console.print(tree)

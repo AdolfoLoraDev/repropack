@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from repropack.utils.environment import (
-    EnvType,
-    detect_env_type,
+from repropack.utils.environment import EnvType, detect_env_type
+from repropack.utils.ignore import list_project_files
+from repropack.utils.lockfiles import (
     generate_conda_lock,
     generate_pip_lock,
     has_editable_installs,
-    list_project_files,
 )
 
 
@@ -43,15 +42,15 @@ class TestGeneratePipLock:
     def test_generates_lockfile(self, tmp_path: Path) -> None:
         """Must create requirements.lock in project path."""
         (tmp_path / "requirements.txt").write_text("numpy\n")
-        result = generate_pip_lock(tmp_path)
+        result = generate_pip_lock(tmp_path, tmp_path / "requirements.lock")
         assert result.exists()
         assert result.name == "requirements.lock"
 
     def test_fallback_warning_in_content(self, tmp_path: Path) -> None:
         """Fallback lockfile must contain warning header."""
-        result = generate_pip_lock(tmp_path)
+        result = generate_pip_lock(tmp_path, tmp_path / "requirements.lock")
         text = result.read_text(encoding="utf-8")
-        assert "WARNING" in text or "Lockfile generation failed" in text
+        assert "no hashes" in text
 
 
 class TestGenerateCondaLock:
@@ -60,7 +59,7 @@ class TestGenerateCondaLock:
     def test_generates_lockfile(self, tmp_path: Path) -> None:
         """Must create conda-lock.yml in project path."""
         (tmp_path / "environment.yml").write_text("name: test\n")
-        result = generate_conda_lock(tmp_path)
+        result = generate_conda_lock(tmp_path, tmp_path / "conda-lock.yml")
         assert result.exists()
         assert result.name == "conda-lock.yml"
 

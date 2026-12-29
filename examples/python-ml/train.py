@@ -11,7 +11,7 @@ with open("data/raw.csv") as fh:
         ys.append(float(row["y"]))
 
 n = len(xs)
-slope = (n * sum(x * y for x, y in zip(xs, ys)) - sum(xs) * sum(ys)) / (
+slope = (n * sum(x * y for x, y in zip(xs, ys, strict=True)) - sum(xs) * sum(ys)) / (
     n * sum(x * x for x in xs) - sum(xs) ** 2
 )
 pathlib.Path("results").mkdir(exist_ok=True)

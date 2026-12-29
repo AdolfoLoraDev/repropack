@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.text import Text
 
 from repropack import __version__
 from repropack.core.capture import capture_project
@@ -21,6 +24,19 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+@contextmanager
+def _report_errors() -> Iterator[None]:
+    """Turn any exception into a one-line error and exit code 1."""
+    try:
+        yield
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        # Text, not markup: messages may contain brackets from user files.
+        console.print("[bold red]Error:[/bold red]", Text(str(exc)))
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -80,10 +96,16 @@ def capture(
         "--allow-secrets",
         help="Keep files flagged as secrets instead of excluding them.",
     ),
-    platform: str = typer.Option(
-        "linux/amd64",
+    platform: str | None = typer.Option(
+        None,
         "--platform",
-        help="Target container platform for reproducible builds.",
+        help="Target container platform (default: linux/amd64).",
+    ),
+    record: bool = typer.Option(
+        False,
+        "--record",
+        help="Run the steps now, on this machine, and store the files they "
+        "produce as the expected outputs for 'run --strict'.",
     ),
 ) -> None:
     """Capture a project into a reproducible .rpk package."""
@@ -99,7 +121,7 @@ def capture(
                 )
             )
 
-    try:
+    with _report_errors():
         if container not in ("docker", "apptainer", "both"):
             console.print(
                 f"[bold red]Error:[/bold red] invalid --container '{container}' "
@@ -109,7 +131,7 @@ def capture(
         from repropack.core.data import parse_data_refs
 
         refs = parse_data_refs(data_ref)
-        result = capture_project(
+        capture_project(
             project,
             output,
             extra_steps=extra_steps or None,
@@ -120,11 +142,8 @@ def capture(
             data_refs=refs or None,
             allow_secrets=allow_secrets,
             platform=platform,
+            record=record,
         )
-        console.print(f"[bold green]Success:[/bold green] {result}")
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -194,9 +213,21 @@ def run(
         "--from",
         help="Run from this step id onwards (dependency order).",
     ),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Save every file produced by the steps to this (empty) directory.",
+        resolve_path=True,
+    ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="Run the steps without network access (Docker only).",
+    ),
 ) -> None:
     """Reproduce a .rpk package."""
-    try:
+    with _report_errors():
         run_package(
             rpk,
             tag=tag,
@@ -210,10 +241,9 @@ def run(
             report=report,
             only=only or None,
             from_step=from_step,
+            output_dir=output,
+            offline=offline,
         )
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -243,34 +273,26 @@ def graph(
     import json
     import zipfile
 
-    with zipfile.ZipFile(rpk, "r") as zf:
-        prov_data = json.loads(zf.read("provenance.json"))
+    with _report_errors():
+        if format not in ("dot", "mermaid", "html", "png", "provxml", "xml"):
+            raise ValueError(f"Unsupported format: {format}")
+        with zipfile.ZipFile(rpk, "r") as zf:
+            prov_data = json.loads(zf.read("provenance.json"))
 
-    # Rebuild PROV document (avoids the serializer registry / rdflib).
-    prov = ProvenanceGraph.from_prov_json(prov_data)
-
-    if format == "dot":
-        text = prov.to_dot()
-        output.write_text(text, encoding="utf-8")
-    elif format == "mermaid":
-        text = prov.to_mermaid()
-        output.write_text(text, encoding="utf-8")
-    elif format == "html":
-        text = prov.to_html(title=f"Provenance: {rpk.name}")
-        output.write_text(text, encoding="utf-8")
-    elif format in ("provxml", "xml"):
-        text = prov.to_provxml()
-        output.write_text(text, encoding="utf-8")
-    elif format == "png":
-        dot = prov.to_dot()
-        # Requires Graphviz installed on the system
-        import graphviz
-
-        src = graphviz.Source(dot)
-        src.render(str(output.with_suffix("")), format="png", cleanup=True)
-    else:
-        console.print(f"[bold red]Unsupported format:[/bold red] {format}")
-        raise typer.Exit(code=1)
+        # Rebuild PROV document (avoids the serializer registry / rdflib).
+        prov = ProvenanceGraph.from_prov_json(prov_data)
+        if format == "png":
+            output = output.with_suffix(".png")
+            prov.to_png(output)
+        else:
+            text = {
+                "dot": prov.to_dot,
+                "mermaid": prov.to_mermaid,
+                "html": lambda: prov.to_html(title=f"Provenance: {rpk.name}"),
+                "provxml": prov.to_provxml,
+                "xml": prov.to_provxml,
+            }[format]()
+            output.write_text(text, encoding="utf-8")
 
     console.print(f"[bold green]Graph saved:[/bold green] {output}")
 
@@ -286,11 +308,8 @@ def inspect(
     ),
 ) -> None:
     """Pretty-print the contents of a .rpk package."""
-    try:
+    with _report_errors():
         inspect_package(rpk)
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -304,7 +323,7 @@ def validate(
     ),
 ) -> None:
     """Validate the structure and integrity of a .rpk package."""
-    try:
+    with _report_errors():
         result = validate_package(rpk)
         if result.valid:
             console.print("[bold green]✔ Package is valid[/bold green]")
@@ -316,9 +335,6 @@ def validate(
             console.print(f"  [yellow]WARN:[/yellow] {warn}")
         if not result.valid:
             raise typer.Exit(code=1)
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -349,14 +365,14 @@ def publish(
     """Publish a package: generate CITATION.cff and optionally deposit it."""
     from repropack.core.publish import publish_package
 
-    try:
+    with _report_errors():
         result = publish_package(rpk, to=to, token=token, sandbox=sandbox)
         console.print(f"[bold green]CITATION.cff:[/bold green] {result['citation']}")
         if "url" in result:
-            console.print(f"[bold green]Deposited:[/bold green] {result['url']}")
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
+            label = "Deposited (draft)" if to == "zenodo" else "Deposited"
+            console.print(f"[bold green]{label}:[/bold green] {result['url']}")
+            if to == "zenodo":
+                console.print("Review it there and press Publish to mint the DOI.")
 
 
 @app.command()
@@ -381,11 +397,8 @@ def diff(
 
     from repropack.core.diff import diff_packages
 
-    try:
+    with _report_errors():
         result = diff_packages(rpk_a, rpk_b)
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
     if result.identical:
         console.print("[bold green]✔ Packages are equivalent[/bold green]")
@@ -394,6 +407,9 @@ def diff(
     if result.base_image_changed:
         old, new = result.base_image_changed
         console.print(f"[bold]Base image:[/bold] {old} [red]→[/red] {new}")
+
+    for change in result.environment_changed:
+        console.print("[bold]Environment:[/bold]", Text(change))
 
     table = Table(title="Differences")
     table.add_column("Category", style="bold")
@@ -457,13 +473,10 @@ def export(
         console.print("[bold red]Error:[/bold red] --output is required")
         raise typer.Exit(code=1)
 
-    try:
+    with _report_errors():
         func = get_exporter(exporter)
         result = func(rpk, output)
         console.print(f"[bold green]Exported:[/bold green] {result}")
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -489,16 +502,13 @@ def sign(
     """Sign a .rpk package (SHA256 attestation, or cosign with --cosign)."""
     from repropack.core import sign as sign_mod
 
-    try:
+    with _report_errors():
         if cosign:
             out = sign_mod.sign_with_cosign(rpk, key=key)
             console.print(f"[bold green]Signature:[/bold green] {out}")
         else:
             out = sign_mod.attest_package(rpk)
             console.print(f"[bold green]Attestation:[/bold green] {out}")
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -530,27 +540,32 @@ def verify(
         "--key",
         help="cosign public key path (with --cosign).",
     ),
+    identity: str | None = typer.Option(
+        None,
+        "--identity",
+        help="Expected signer identity for keyless cosign signatures.",
+    ),
+    issuer: str | None = typer.Option(
+        None,
+        "--issuer",
+        help="Expected OIDC issuer for keyless cosign signatures.",
+    ),
 ) -> None:
     """Verify a .rpk package's signature or attestation."""
     from repropack.core import sign as sign_mod
 
-    try:
+    with _report_errors():
         if cosign:
-            if bundle is None or key is None:
-                console.print(
-                    "[bold red]Error:[/bold red] --cosign requires "
-                    "--bundle and --key"
-                )
-                raise typer.Exit(code=1)
-            sign_mod.verify_with_cosign(rpk, bundle, str(key))
+            sign_mod.verify_with_cosign(
+                rpk,
+                bundle or rpk.with_name(rpk.name + ".bundle"),
+                key,
+                identity=identity,
+                issuer=issuer,
+            )
         else:
             sign_mod.verify_attestation(rpk, attestation)
         console.print("[bold green]✔ Verification succeeded[/bold green]")
-    except typer.Exit:
-        raise
-    except Exception as exc:
-        console.print(f"[bold red]✘ Verification failed:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -590,7 +605,7 @@ def migrate(
     """Upgrade a .rpk to the current manifest format version."""
     from repropack.core.migrate import migrate_package
 
-    try:
+    with _report_errors():
         result = migrate_package(rpk, output)
         if result["from"] == result["to"]:
             console.print(
@@ -601,9 +616,6 @@ def migrate(
                 f"[bold green]Migrated[/bold green] {result['from']} "
                 f"→ {result['to']}"
             )
-    except Exception as exc:
-        console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
 
 
 @app.command()

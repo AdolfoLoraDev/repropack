@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "repropack"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Open-source CLI tool to create reproducible research packages (.rpk) with frozen environments, W3C PROV provenance, and Docker automation."
 readme = "README.md"
 license = {text = "MIT"}
@@ -21,6 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Build Tools",
 ]
@@ -30,11 +32,12 @@ dependencies = [
     "pyyaml>=6.0",
     "networkx>=3.0",
     "graphviz>=0.20",
-    "prov>=2.0.0",
+    "prov[dot]>=2.0.0",
     "lxml>=4.9.0",
-    "docker>=7.0.0",
     "rich>=13.0.0",
     "packaging>=23.0",
+    "pathspec>=0.12",
+    "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
@@ -55,8 +58,16 @@ docs = [
 [project.scripts]
 repropack = "repropack.cli:app"
 
+[tool.hatch.version]
+path = "src/repropack/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/repropack"]
+
+[tool.hatch.build.targets.sdist]
+# An explicit list: anything else in the checkout (virtualenvs, caches) must
+# never reach PyPI.
+only-include = ["src", "tests", "docs", "examples", "CHANGELOG.md", "CITATION.cff"]
 
 [tool.black]
 line-length = 88
@@ -94,7 +105,20 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "--cov=src/repropack --cov-report=term-missing --cov-report=xml --cov-report=html"
+markers = [
+    "network: uses real network/tooling (image digests, uv resolution)",
+    "docker: builds and runs real containers (needs a Docker daemon)",
+    "apptainer: builds and runs real containers (needs Apptainer)",
+]
+# Container tests take minutes: they only run when asked for with -m.
+addopts = [
+    "--strict-markers",
+    "-m=not docker and not apptainer",
+    "--cov=src/repropack",
+    "--cov-report=term-missing",
+    "--cov-report=xml",
+    "--cov-report=html",
+]
 
 [tool.mypy]
 python_version = "3.10"
@@ -107,7 +131,7 @@ warn_unused_ignores = true
 module = ["repropack.cli"]
 disable_error_code = ["misc"]
 [[tool.mypy.overrides]]
-module = ["networkx.*", "prov.*", "yaml.*", "graphviz.*"]
+module = ["networkx.*", "prov.*", "yaml.*", "graphviz.*", "boto3.*", "tomli.*"]
 ignore_missing_imports = true
 [[tool.mypy.overrides]]
 # Tests use pytest fixtures/parametrize (untyped decorators) and module-level

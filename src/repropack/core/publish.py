@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -62,14 +64,17 @@ def generate_citation_cff(manifest: ReproPackManifest) -> str:
 
     cff: dict[str, Any] = {
         "cff-version": "1.2.0",
-        "message": "If you use this software, please cite it as below.",
+        "message": "If you use this research package, please cite it as below.",
         "title": meta.name,
-        "version": manifest.repropack_version,
         "date-released": meta.created_at.date().isoformat(),
         "authors": authors,
     }
     if meta.description:
         cff["abstract"] = meta.description
+    if meta.git:
+        cff["commit"] = meta.git.commit
+        if meta.git.remote and meta.git.remote.startswith("http"):
+            cff["repository-code"] = meta.git.remote
 
     return str(yaml.safe_dump(cff, sort_keys=False, allow_unicode=True))
 
@@ -93,12 +98,50 @@ def write_citation(rpk_path: Path, output: Path | None = None) -> Path:
     manifest = _load_manifest_from_rpk(rpk_path)
     cff = generate_citation_cff(manifest)
     target = output or rpk_path.parent / "CITATION.cff"
+    if output is None and target.exists() and target.read_text("utf-8") != cff:
+        # Never clobber a citation file somebody wrote by hand.
+        target = rpk_path.parent / f"{rpk_path.stem}.CITATION.cff"
     target.write_text(cff, encoding="utf-8")
     return target
 
 
+def _api(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    upload: Path | None = None,
+) -> dict[str, Any]:
+    """Call a JSON API with a bearer token, optionally streaming a file body.
+
+    The token travels in a header, never in the URL (URLs end up in logs).
+    """
+    headers = {"Authorization": f"Bearer {token}"}
+    if upload is not None:
+        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Length"] = str(upload.stat().st_size)
+        with upload.open("rb") as body:
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=3600) as resp:  # noqa: S310
+                raw = resp.read()
+    else:
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+            raw = resp.read()
+    result = json.loads(raw.decode("utf-8")) if raw else {}
+    return result if isinstance(result, dict) else {}
+
+
 def _zenodo_deposit(rpk_path: Path, token: str, sandbox: bool = False) -> str:
-    """Create a Zenodo deposition and upload the package.
+    """Create a **draft** Zenodo deposition containing the package.
+
+    The draft is left unpublished on purpose: publishing mints a permanent DOI
+    and is a decision for the author.
 
     Args:
         rpk_path: Path to the ``.rpk`` file.
@@ -106,49 +149,48 @@ def _zenodo_deposit(rpk_path: Path, token: str, sandbox: bool = False) -> str:
         sandbox: Use the sandbox instance when ``True``.
 
     Returns:
-        URL of the created deposition.
+        URL of the draft deposition.
 
     Raises:
         RuntimeError: On any API error.
     """
-    import urllib.request
-
     host = "sandbox.zenodo.org" if sandbox else "zenodo.org"
     manifest = _load_manifest_from_rpk(rpk_path)
-    base = f"https://{host}/api/deposit/depositions"
-
+    creators = []
+    for author in map(parse_author, manifest.metadata.authors):
+        creator = {"name": author["name"]}
+        if "orcid" in author:
+            creator["orcid"] = author["orcid"].rsplit("/", 1)[1]
+        creators.append(creator)
     metadata = {
         "metadata": {
             "title": manifest.metadata.name,
             "upload_type": "software",
             "description": manifest.metadata.description or manifest.metadata.name,
-            "creators": [
-                {"name": parse_author(a)["name"]} for a in manifest.metadata.authors
-            ]
-            or [{"name": "Anonymous"}],
+            "creators": creators or [{"name": "Anonymous"}],
         }
     }
     try:
-        req = urllib.request.Request(
-            f"{base}?access_token={token}",
-            data=json.dumps(metadata).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        deposition = _api(
+            "POST",
+            f"https://{host}/api/deposit/depositions",
+            token,
+            payload=metadata,
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
-            deposition = json.loads(resp.read().decode("utf-8"))
+        filename = urllib.parse.quote(rpk_path.name)
+        _api(
+            "PUT",
+            f"{deposition['links']['bucket']}/{filename}",
+            token,
+            upload=rpk_path,
+        )
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Zenodo deposition failed: {exc}") from exc
+    return str(deposition["links"].get("html", f"https://{host}"))
 
-    return str(deposition.get("links", {}).get("html", f"https://{host}"))
 
-
-def _osf_create_node(rpk_path: Path, token: str, sandbox: bool = False) -> str:
-    """Create an OSF project node for the package via the OSF API.
-
-    Creates the node (project) and returns its URL. Uploading the ``.rpk`` as
-    a file to the node's storage is left as a follow-up (it requires a second,
-    Waterbutler-hosted request).
+def _osf_deposit(rpk_path: Path, token: str, sandbox: bool = False) -> str:
+    """Create a private OSF project and upload the package to its storage.
 
     Args:
         rpk_path: Path to the ``.rpk`` file.
@@ -156,13 +198,11 @@ def _osf_create_node(rpk_path: Path, token: str, sandbox: bool = False) -> str:
         sandbox: Use the OSF test instance when ``True``.
 
     Returns:
-        URL of the created OSF node.
+        URL of the created OSF project.
 
     Raises:
         RuntimeError: On any API error.
     """
-    import urllib.request
-
     host = "api.test.osf.io" if sandbox else "api.osf.io"
     manifest = _load_manifest_from_rpk(rpk_path)
     payload = {
@@ -175,23 +215,17 @@ def _osf_create_node(rpk_path: Path, token: str, sandbox: bool = False) -> str:
             },
         }
     }
+    nodes = f"https://{host}/v2/nodes/"
     try:
-        req = urllib.request.Request(
-            f"https://{host}/v2/nodes/",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
-            node = json.loads(resp.read().decode("utf-8"))
+        node = _api("POST", nodes, token, payload=payload)["data"]
+        providers = _api("GET", f"{nodes}{node['id']}/files/", token)["data"]
+        upload_url = providers[0]["links"]["upload"]
+        query = urllib.parse.urlencode({"kind": "file", "name": rpk_path.name})
+        joiner = "&" if "?" in upload_url else "?"
+        _api("PUT", f"{upload_url}{joiner}{query}", token, upload=rpk_path)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"OSF deposition failed: {exc}") from exc
-
-    links = node.get("data", {}).get("links", {})
-    return str(links.get("html", f"https://{host}"))
+    return str(node.get("links", {}).get("html", f"https://{host}"))
 
 
 def publish_package(
@@ -233,6 +267,6 @@ def publish_package(
     if to == "zenodo":
         result["url"] = _zenodo_deposit(rpk_path, resolved_token, sandbox=sandbox)
     else:  # osf
-        result["url"] = _osf_create_node(rpk_path, resolved_token, sandbox=sandbox)
+        result["url"] = _osf_deposit(rpk_path, resolved_token, sandbox=sandbox)
 
     return result

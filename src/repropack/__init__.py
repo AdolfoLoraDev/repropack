@@ -1,3 +1,3 @@
-"""ReproPack: herramienta CLI para paquetes de investigación reproducibles."""
+"""ReproPack: reproducible research packages."""
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"

@@ -100,7 +100,17 @@ def fake_subprocess(monkeypatch: pytest.MonkeyPatch) -> SpySubprocess:
             spy.calls.append([cmd])
         return FakeResult()
 
+    def _stream(cmd: list[str] | str, **kwargs: Any) -> tuple[int, str]:
+        _run(cmd)
+        return 0, "fake stdout"
+
     monkeypatch.setattr("repropack.core.run.subprocess.run", _run)
+    monkeypatch.setattr("repropack.core.run.stream_command", _stream)
+    monkeypatch.setattr("repropack.core.capture.get_python_version", lambda *a: "3.11")
+    for module in ("core.run", "utils.lockfiles"):
+        monkeypatch.setattr(
+            f"repropack.{module}.installed_distributions", lambda *a, **k: {}
+        )
     return spy
 
 
@@ -121,7 +131,7 @@ def _patch_digest_for_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent network/docker calls during capture in run tests."""
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -232,16 +242,9 @@ class TestRunStepInDocker:
 
     def test_failure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Must raise RuntimeError on non-zero exit."""
-
-        def _bad_run(cmd: list[str] | str, **kwargs: Any) -> Any:
-            class BadResult:
-                returncode = 1
-                stdout = ""
-                stderr = "error msg"
-
-            return BadResult()
-
-        monkeypatch.setattr("repropack.core.run.subprocess.run", _bad_run)
+        monkeypatch.setattr(
+            "repropack.core.run.stream_command", lambda *a, **k: (1, "error msg")
+        )
         rep = Reproducer(tmp_path / "dummy.rpk")
         step = Step(id="s1", type=StepType.AUTOMATIC, command="python main.py")
         with pytest.raises(RuntimeError, match="failed with code 1"):
@@ -269,16 +272,9 @@ class TestRunStepLite:
 
     def test_failure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Must raise RuntimeError on non-zero exit."""
-
-        def _bad_run(cmd: list[str] | str, **kwargs: Any) -> Any:
-            class BadResult:
-                returncode = 2
-                stdout = ""
-                stderr = "lite error"
-
-            return BadResult()
-
-        monkeypatch.setattr("repropack.core.run.subprocess.run", _bad_run)
+        monkeypatch.setattr(
+            "repropack.core.run.stream_command", lambda *a, **k: (2, "lite error")
+        )
         rep = Reproducer(tmp_path / "dummy.rpk")
         step = Step(id="s1", type=StepType.AUTOMATIC, command="python main.py")
         with pytest.raises(RuntimeError, match="failed with code 2"):
@@ -360,8 +356,9 @@ class TestManualStepPrompt:
         rpk = _make_rpk(tmp_path, with_manual=True)
         monkeypatch.setattr("repropack.core.run.Confirm.ask", lambda x: False)
         rep = Reproducer(rpk)
-        rep.run()
-        assert "aborted by user" in rep._report_lines[-1]
+        with pytest.raises(RuntimeError, match="stopped at manual step"):
+            rep.run()
+        assert rep._step_records[-1]["status"] == "aborted"
 
     def test_skip_manual(
         self,
@@ -481,8 +478,7 @@ class TestDockerStepExecution:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
-            "repropack.core.run.subprocess.run",
-            lambda *a, **k: _Result(returncode=2, stderr="boom"),
+            "repropack.core.run.stream_command", lambda *a, **k: (2, "boom")
         )
         rep = Reproducer(tmp_path / "x.rpk")
         step = Step(id="s", type=StepType.AUTOMATIC, command="false")
@@ -494,8 +490,10 @@ class TestDockerStepExecution:
     ) -> None:
         import subprocess as sp
 
-        def _raise(*a: object, **k: object) -> None:
-            raise sp.CalledProcessError(1, "docker")
+        def _raise(cmd: list[str], **k: object) -> _Result:
+            if "build" in cmd:
+                raise sp.CalledProcessError(1, "docker")
+            return _Result(returncode=1)  # "docker info": daemon down
 
         monkeypatch.setattr("repropack.core.run.subprocess.run", _raise)
         rep = Reproducer(tmp_path / "x.rpk")
@@ -503,7 +501,7 @@ class TestDockerStepExecution:
         df.write_text("FROM python\n")
         ctx = tmp_path / "ctx"
         ctx.mkdir()
-        with pytest.raises(RuntimeError, match="Error building Docker image"):
+        with pytest.raises(RuntimeError, match="daemon is not running"):
             rep._build_docker(df, ctx, "img")
 
 
@@ -582,8 +580,7 @@ class TestApptainerExecution:
             "repropack.core.run.shutil.which", lambda x: "/bin/apptainer"
         )
         monkeypatch.setattr(
-            "repropack.core.run.subprocess.run",
-            lambda *a, **k: _Result(returncode=3, stderr="bad"),
+            "repropack.core.run.stream_command", lambda *a, **k: (3, "bad")
         )
         rep = Reproducer(tmp_path / "x.rpk")
         rep._sif_path = tmp_path / "e.sif"
@@ -646,7 +643,8 @@ class TestStrictAndProfileDocker:
             file_hashes={},
         )
         rep = Reproducer(tmp_path / "x.rpk", strict=True)
-        rep._verify_outputs(manifest, tmp_path)  # no captured hash -> warn, no raise
+        with pytest.raises(RuntimeError, match="no expected hash"):
+            rep._verify_outputs(manifest, tmp_path)
 
     def test_profile_in_docker_mode(
         self,

@@ -18,6 +18,7 @@ class PackageDiff:
     """Structured difference between two ``.rpk`` packages."""
 
     base_image_changed: tuple[str, str] | None = None
+    environment_changed: list[str] = field(default_factory=list)
     steps_added: list[str] = field(default_factory=list)
     steps_removed: list[str] = field(default_factory=list)
     steps_changed: list[str] = field(default_factory=list)
@@ -34,6 +35,7 @@ class PackageDiff:
         return not any(
             [
                 self.base_image_changed,
+                self.environment_changed,
                 self.steps_added,
                 self.steps_removed,
                 self.steps_changed,
@@ -91,14 +93,22 @@ def diff_packages(rpk_a: Path, rpk_b: Path) -> PackageDiff:
             man_b.environment.base_image,
         )
 
-    # Steps (compare by id; "changed" when type or command differs)
+    env_a, env_b = man_a.environment.model_dump(), man_b.environment.model_dump()
+    diff.environment_changed = [
+        f"{key}: {env_a[key]} → {env_b[key]}"
+        for key in env_a
+        if key != "base_image" and env_a[key] != env_b[key]
+    ]
+
+    # Steps (compare by id; "changed" when anything but the prose differs)
     steps_a = {s.id: s for s in man_a.steps}
     steps_b = {s.id: s for s in man_b.steps}
     diff.steps_added = sorted(set(steps_b) - set(steps_a))
     diff.steps_removed = sorted(set(steps_a) - set(steps_b))
     for sid in sorted(set(steps_a) & set(steps_b)):
         sa, sb = steps_a[sid], steps_b[sid]
-        if sa.command != sb.command or sa.type != sb.type:
+        prose = {"description"}
+        if sa.model_dump(exclude=prose) != sb.model_dump(exclude=prose):
             diff.steps_changed.append(sid)
 
     # Files (compare by file_hashes)

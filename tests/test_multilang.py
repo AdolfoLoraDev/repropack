@@ -11,11 +11,8 @@ from repropack.core.capture import capture_project
 from repropack.core.docker_generator import generate_dockerfile
 from repropack.core.manifest import EnvironmentSpec, ReproPackManifest
 from repropack.core.run import Reproducer
-from repropack.utils.environment import (
-    detect_julia_project,
-    detect_r_renv,
-    list_project_files,
-)
+from repropack.utils.environment import detect_julia_project, detect_r_renv
+from repropack.utils.ignore import list_project_files
 
 
 @pytest.fixture(autouse=True)  # type: ignore[misc]
@@ -23,7 +20,7 @@ def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Avoid network/docker calls when resolving base-image digests."""
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -79,7 +76,9 @@ class TestMultiLangDockerfile:
     def test_dockerfile_includes_julia(self) -> None:
         """Dockerfile must install Julia and instantiate when julia_project set."""
         env = EnvironmentSpec(
-            base_image="python:3.11-slim", julia_project="Project.toml"
+            base_image="python:3.11-slim",
+            julia_project="Project.toml",
+            julia_manifest=True,
         )
         dockerfile = generate_dockerfile(env)
         assert "julia" in dockerfile
@@ -140,7 +139,7 @@ class TestMultiLangCapture:
         assert manifest.environment.r_renv == "renv.lock"
         assert any(s.command == "Rscript analysis.R" for s in manifest.steps)
         assert "project/renv.lock" in names
-        assert "r-base" in dockerfile
+        assert "FROM rocker/r-ver:4.3.0@" in dockerfile
 
     def test_capture_julia_project(self, tmp_path: Path) -> None:
         """A Julia project produces a Julia-aware manifest and stages files."""

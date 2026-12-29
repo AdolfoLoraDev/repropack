@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import types
 import zipfile
@@ -125,19 +126,14 @@ class TestFetchDatasets:
     def test_download_http_real(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class _Resp:
-            def __enter__(self) -> _Resp:
-                return self
+        class _Resp(io.BytesIO):
+            headers = {"Content-Type": "application/octet-stream"}
 
-            def __exit__(self, *a: Any) -> None:
-                return None
-
-            def read(self) -> bytes:
-                return b"downloaded"
+        page = _Resp(b"downloaded")
 
         import urllib.request
 
-        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _Resp())
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: page)
         target = tmp_path / "sub/file.bin"
         data_mod._download_http("https://x/file", target)
         assert target.read_bytes() == b"downloaded"
@@ -199,25 +195,10 @@ class _OsfResp:
 
 
 class TestOsf:
-    def test_osf_create_node(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import urllib.request
-
-        from repropack.core import publish
-
-        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _OsfResp())
-        url = publish._osf_create_node(
-            _rpk_with_manifest(tmp_path), "tok", sandbox=True
-        )
-        assert url == "https://osf.io/abcde/"
-
     def test_publish_osf(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from repropack.core import publish
 
-        monkeypatch.setattr(
-            publish, "_osf_create_node", lambda *a, **k: "https://osf/x"
-        )
+        monkeypatch.setattr(publish, "_osf_deposit", lambda *a, **k: "https://osf/x")
         result = publish.publish_package(
             _rpk_with_manifest(tmp_path), to="osf", token="tok"
         )
@@ -235,7 +216,7 @@ class TestOsf:
 
         monkeypatch.setattr(urllib.request, "urlopen", _boom)
         with pytest.raises(RuntimeError, match="OSF deposition failed"):
-            publish._osf_create_node(_rpk_with_manifest(tmp_path), "tok")
+            publish._osf_deposit(_rpk_with_manifest(tmp_path), "tok")
 
 
 # =====================================================================

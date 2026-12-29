@@ -11,7 +11,7 @@ authors:
   - given-names: Adolfo
     family-names: Laviana
     # orcid: "https://orcid.org/0000-0000-0000-0000"  # TODO: add your ORCID
-version: "0.1.1"
+version: "0.2.0"
 date-released: "2026-06-09"
 license: MIT
 repository-code: "https://github.com/AdolfoLoraDev/repropack"

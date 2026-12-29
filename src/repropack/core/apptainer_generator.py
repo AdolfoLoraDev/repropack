@@ -1,15 +1,26 @@
 """Apptainer/Singularity definition-file generation for HPC reproducibility.
 
 Apptainer (formerly Singularity) is the de-facto container runtime on HPC
-clusters where Docker is unavailable. This module renders a ``.def`` file
-equivalent to the strict Dockerfile produced by :mod:`docker_generator`.
+clusters where Docker is unavailable. The ``.def`` file renders the same
+install plan as the Dockerfile.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
+import json
 
+from repropack.core.install_plan import (
+    image_repository,
+    install_plan,
+    runtime_environment,
+)
 from repropack.core.manifest import EnvironmentSpec
+
+
+def _from_reference(image: str) -> str:
+    """Drop the tag of a pinned image: Apptainer rejects tag plus digest."""
+    _, _, digest = image.partition("@")
+    return f"{image_repository(image)}@{digest}" if digest else image
 
 
 def generate_apptainer_def(
@@ -20,114 +31,34 @@ def generate_apptainer_def(
 ) -> str:
     """Generate an Apptainer ``.def`` file from an environment specification.
 
-    The definition bootstraps from the same Docker base image (via the
-    ``docker`` bootstrap agent) and mirrors the Dockerfile install steps:
-    system packages, Python/Conda/R/Julia dependencies and project files.
-
     Args:
         env: Environment specification.
         workdir: Working directory inside the container.
-        project_files: Relative paths to copy into the image.
-        pip_require_hashes: Pass ``--require-hashes`` to pip (only when the
-            lockfile carries ``--hash=`` entries).
+        project_files: Relative paths shipped in the build context. If any, the
+            whole context is copied: ``%files`` can neither quote spaces nor
+            escape glob characters in individual names.
+        pip_require_hashes: Pass ``--require-hashes`` to pip.
 
     Returns:
         Apptainer definition file content.
     """
-    # The base image may carry a digest (image@sha256:...). Apptainer's docker
-    # bootstrap expects the From: field without the scheme.
-    base = env.base_image
-
-    post: list[str] = [f"mkdir -p {workdir}"]
-    files: list[str] = []
-
-    if env.system_packages:
-        pkgs = " ".join(env.system_packages)
-        post.append("apt-get update")
-        post.append(f"apt-get install -y --no-install-recommends {pkgs}")
-        post.append("rm -rf /var/lib/apt/lists/*")
-
-    if env.python_requirements:
-        req = Path(env.python_requirements).name
-        files.append(f"{env.python_requirements} {workdir}/{req}")
-        hashes = " --require-hashes" if pip_require_hashes else ""
-        post.append(f"pip install --no-cache-dir{hashes} -r {workdir}/{req}")
-
-    if env.conda_environment:
-        conda = Path(env.conda_environment).name
-        files.append(f"{env.conda_environment} {workdir}/{conda}")
-        post.append(
-            f"conda env update -n base -f {workdir}/{conda} && conda clean -afy"
-        )
-
-    if env.r_renv:
-        renv = Path(env.r_renv).name
-        post.append(
-            "apt-get update && apt-get install -y --no-install-recommends r-base"
-        )
-        post.append("rm -rf /var/lib/apt/lists/*")
-        post.append(
-            "R -e \"install.packages('renv', repos='https://cloud.r-project.org')\""
-        )
-        files.append(f"{env.r_renv} {workdir}/{renv}")
-        post.append(f"R -e \"renv::restore(lockfile='{workdir}/{renv}')\"")
-
-    if env.julia_project:
-        proj = Path(env.julia_project).name
-        post.append(
-            "JULIA_VERSION=1.10.4 && "
-            "apt-get update && apt-get install -y --no-install-recommends "
-            "curl ca-certificates && rm -rf /var/lib/apt/lists/* && "
-            'curl -fsSL "https://julialang-s3.julialang.org/bin/linux/x64/'
-            '${JULIA_VERSION%.*}/julia-${JULIA_VERSION}-linux-x86_64.tar.gz" '
-            "| tar -xz -C /opt && "
-            "ln -s /opt/julia-${JULIA_VERSION}/bin/julia /usr/local/bin/julia"
-        )
-        files.append(f"{env.julia_project} {workdir}/{proj}")
-        files.append(f"Manifest.toml {workdir}/Manifest.toml")
-        post.append(f'julia --project={workdir} -e "using Pkg; Pkg.instantiate()"')
-
-    already = {
-        Path(p).name
-        for p in (
-            env.python_requirements,
-            env.conda_environment,
-            env.r_renv,
-            env.julia_project,
-            "Manifest.toml" if env.julia_project else None,
-        )
-        if p
-    }
-    if project_files:
-        for f in project_files:
-            safe = Path(f).as_posix()
-            if Path(safe).name in already:
-                continue
-            files.append(f"{safe} {workdir}/{safe}")
-
-    sections: list[str] = [
-        "Bootstrap: docker",
-        f"From: {base}",
-        "",
-        "%files",
+    blocks = install_plan(env, workdir, pip_require_hashes)
+    exports = [
+        f"    export {key}={json.dumps(value)}"
+        for key, value in runtime_environment(env, workdir, project_files).items()
     ]
-    sections.extend(f"    {entry}" for entry in files)
-    sections.extend(
-        [
-            "",
-            "%post",
-            "    export DEBIAN_FRONTEND=noninteractive",
-        ]
-    )
-    sections.extend(f"    {cmd}" for cmd in post)
-    sections.extend(
-        [
-            "",
-            "%environment",
-            f'    export PYTHONPATH="{workdir}"',
-            "",
-            "%runscript",
-            '    echo "Use repropack run to execute the defined steps"',
-        ]
-    )
-    return "\n".join(sections) + "\n"
+
+    files = [f"{src} {dest}" for block in blocks for src, dest in block.files]
+    if project_files:
+        files.append(f". {workdir}")
+
+    lines = [f"# Base image: {env.base_image}"]
+    lines += ["Bootstrap: docker", f"From: {_from_reference(env.base_image)}", ""]
+    lines += ["%files", *(f"    {entry}" for entry in files), ""]
+    lines += ["%post", "    set -e", *exports, f"    mkdir -p {workdir}"]
+    for block in blocks:
+        lines.append(f"    # {block.comment}")
+        lines += [f"    {command}" for command in block.commands]
+    lines += ["", "%environment", *exports, ""]
+    lines += ["%runscript", '    echo "Use repropack run to execute the defined steps"']
+    return "\n".join(lines) + "\n"

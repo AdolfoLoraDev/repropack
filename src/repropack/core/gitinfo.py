@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,6 +24,11 @@ def _git(project_path: Path, *args: str) -> str | None:
     if result.returncode != 0:
         return None
     return result.stdout.strip()
+
+
+def strip_credentials(url: str) -> str:
+    """Remove ``user:token@`` from an HTTP(S) remote so it is never published."""
+    return re.sub(r"^(https?://)[^/@]+@", r"\1", url)
 
 
 def get_git_info(project_path: Path) -> GitInfo | None:
@@ -48,6 +54,6 @@ def get_git_info(project_path: Path) -> GitInfo | None:
     return GitInfo(
         commit=commit,
         branch=branch or None,
-        remote=remote or None,
+        remote=strip_credentials(remote) if remote else None,
         dirty=bool(status),
     )
