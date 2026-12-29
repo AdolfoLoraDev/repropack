@@ -7,6 +7,6 @@ ReproPack auto-detects `prepare.py` and `train.py` as ordered steps and
 generates a pip lockfile.
 
 ```bash
-repropack capture -p . -o python-ml.rpk
-repropack run python-ml.rpk --lite
+repropack capture -p . -o python-ml.rpk --record
+repropack run python-ml.rpk --lite --strict --output results-check
 ```

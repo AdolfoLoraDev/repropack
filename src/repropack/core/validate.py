@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,15 @@ class ValidationResult:
     def add_warning(self, msg: str) -> None:
         """Append a warning message."""
         self.warnings.append(msg)
+
+
+def _sha256_member(zf: zipfile.ZipFile, name: str) -> str:
+    """Hash an archive member without loading it whole into memory."""
+    digest = hashlib.sha256()
+    with zf.open(name) as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def validate_package(rpk_path: Path) -> ValidationResult:
@@ -75,18 +85,23 @@ def validate_package(rpk_path: Path) -> ValidationResult:
 
             # 3. File hash verification
             if manifest and manifest.file_hashes:
-                for rel_path, expected_hash in manifest.file_hashes.items():
-                    arcname = f"project/{rel_path}"
-                    if arcname not in namelist:
+                names = set(namelist)
+                expected = {f"project/{k}": v for k, v in manifest.file_hashes.items()}
+                expected.update(manifest.artifact_hashes)
+                for rel_path, expected_hash in expected.items():
+                    if rel_path not in names:
                         result.add_error(f"Hash check: missing file {rel_path}")
                         continue
-                    data = zf.read(arcname)
-                    actual_hash = hashlib.sha256(data).hexdigest()
+                    actual_hash = _sha256_member(zf, rel_path)
                     if actual_hash != expected_hash:
                         result.add_error(
                             f"Hash mismatch for {rel_path}: "
                             f"expected {expected_hash}, got {actual_hash}"
                         )
+                if manifest.artifact_hashes:
+                    unknown = names - set(expected) - {"repropack.yml"}
+                    for name in sorted(n for n in unknown if not n.endswith("/")):
+                        result.add_error(f"File not listed in the manifest: {name}")
             elif manifest:
                 result.add_warning(
                     "No file_hashes in manifest; integrity check skipped"
@@ -95,6 +110,9 @@ def validate_package(rpk_path: Path) -> ValidationResult:
             # 4. Verify the Dockerfile provides every required runtime
             if manifest and "Dockerfile" in namelist:
                 dockerfile = zf.read("Dockerfile").decode("utf-8")
+                conda = manifest.environment.conda_environment
+                if conda and conda in namelist:
+                    dockerfile += zf.read(conda).decode("utf-8")
                 _check_runtimes(manifest, dockerfile, result)
 
             # 4b. Validate the step dependency graph (cycles / unknown deps)
@@ -104,12 +122,17 @@ def validate_package(rpk_path: Path) -> ValidationResult:
                 except ValueError as exc:
                     result.add_error(f"Invalid step dependency graph: {exc}")
 
+            if manifest and not manifest.output_hashes:
+                result.add_warning(
+                    "No expected output hashes; 'run --strict' cannot verify results"
+                )
+
             # 5. Detect editable installs in requirements
             if manifest and manifest.environment.python_requirements:
                 req_arc = manifest.environment.python_requirements
                 if req_arc in namelist:
                     req_text = zf.read(req_arc).decode("utf-8")
-                    if "-e " in req_text or "--editable" in req_text:
+                    if re.search(r"^\s*(-e\s|--editable)", req_text, re.MULTILINE):
                         result.add_warning(
                             "Lockfile contains editable installs "
                             "(-e .); reproduction may be fragile"
@@ -126,11 +149,11 @@ def validate_package(rpk_path: Path) -> ValidationResult:
 
 # Map a step language to a token expected in the Dockerfile and the
 # human-readable runtime name used in the warning message.
-_RUNTIME_TOKENS: dict[str, tuple[str, str]] = {
-    "r": ("r-base", "R"),
-    "julia": ("julia", "Julia"),
-    "octave": ("octave", "Octave"),
-    "cmake": ("cmake", "CMake"),
+_RUNTIME_TOKENS: dict[str, tuple[tuple[str, ...], str]] = {
+    "r": (("r-base", "rocker/"), "R"),
+    "julia": (("julia",), "Julia"),
+    "octave": (("octave",), "Octave"),
+    "cmake": (("cmake",), "CMake"),
 }
 
 
@@ -151,9 +174,9 @@ def _check_runtimes(
         token = _RUNTIME_TOKENS.get(lang)
         if token is None:
             continue
-        needle, runtime_name = token
-        if needle not in dockerfile:
+        needles, runtime_name = token
+        if not any(needle in dockerfile for needle in needles):
             result.add_warning(
                 f"Steps require {runtime_name} but the Dockerfile does not "
-                f"install it (missing '{needle}'); reproduction may fail"
+                f"install it (missing '{needles[0]}'); reproduction may fail"
             )

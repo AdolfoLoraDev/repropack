@@ -8,30 +8,35 @@ final ZIP packaging.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 from pathlib import Path
 
+import yaml
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.text import Text
 
 from repropack.core.apptainer_generator import generate_apptainer_def
 from repropack.core.data import build_data_manifest, save_data_manifest
 from repropack.core.docker_generator import generate_dockerfile, get_base_image_digest
 from repropack.core.gitinfo import get_git_info
 from repropack.core.manifest import (
+    FORMAT_VERSION,
     EnvironmentSpec,
     GitInfo,
     Metadata,
     ReproPackManifest,
     Step,
     StepType,
+    topological_order,
 )
 from repropack.core.provenance import ProvenanceGraph
 from repropack.core.secrets import scan_secrets
@@ -40,15 +45,36 @@ from repropack.utils.environment import (
     detect_env_type,
     detect_julia_project,
     detect_r_renv,
+    get_python_version,
+    julia_version,
+    load_toml,
+    project_python,
+    r_version,
+)
+from repropack.utils.files import files_under, is_under, safe_join, sha256_file
+from repropack.utils.ignore import list_project_files
+from repropack.utils.lockfiles import (
     generate_conda_lock,
     generate_pip_lock,
-    list_project_files,
     lockfile_has_hashes,
 )
 
 console = Console()
 
 RPK_EXTENSION = ".rpk"
+DEFAULT_PLATFORM = "linux/amd64"
+CONDA_IMAGE = "condaforge/miniforge3:24.11.3-0"
+
+# Script suffix -> (interpreter, language tag)
+_RUNNERS = {
+    ".py": ("python", "python"),
+    ".R": ("Rscript", "r"),
+    ".jl": ("julia --project=.", "julia"),
+    ".sh": ("bash", "shell"),
+}
+
+# base_image placeholder meaning "let ReproPack choose".
+_AUTO = "auto"
 
 # Minimum date ZIP supports; used when SOURCE_DATE_EPOCH is unset so archives
 # are still byte-stable across captures.
@@ -61,7 +87,8 @@ def _source_date_epoch() -> int | None:
     if raw is None:
         return None
     try:
-        return int(raw)
+        # ZIP cannot represent dates before 1980.
+        return max(int(raw), 315532800)
     except ValueError:
         return None
 
@@ -99,13 +126,26 @@ def write_deterministic_zip(staging: Path, output: Path) -> None:
         key=lambda p: p.relative_to(staging).as_posix(),
     )
     date_time = _zip_date_time()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fpath in entries:
-            arcname = fpath.relative_to(staging).as_posix()
-            info = zipfile.ZipInfo(arcname, date_time=date_time)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            zf.writestr(info, fpath.read_bytes())
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Write aside and rename, so an interrupted run never leaves half a package.
+    partial = output.with_name(f".{output.name}.partial")
+    try:
+        with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fpath in entries:
+                arcname = fpath.relative_to(staging).as_posix()
+                stat = fpath.stat()
+                info = zipfile.ZipInfo(arcname, date_time=date_time)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3  # POSIX, whatever the host is
+                info.file_size = stat.st_size
+                mode = 0o755 if stat.st_mode & 0o100 else 0o644
+                info.external_attr = mode << 16
+                with fpath.open("rb") as src, zf.open(info, "w") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        dst.write(chunk)
+        partial.replace(output)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 class CaptureOrchestrator:
@@ -134,7 +174,8 @@ class CaptureOrchestrator:
         data_threshold_mb: float = 50.0,
         data_refs: dict[str, str] | None = None,
         allow_secrets: bool = False,
-        platform: str = "linux/amd64",
+        platform: str | None = None,
+        record: bool = False,
     ) -> None:
         """Initialize the orchestrator.
 
@@ -152,7 +193,10 @@ class CaptureOrchestrator:
             data_refs: Mapping of relative path to an external data source
                 (DOI/Zenodo/S3/DVC/URL) recorded in ``data_manifest.json``.
             allow_secrets: If ``True``, do not exclude files flagged as secrets.
-            platform: Target container platform recorded for reproducible builds.
+            platform: Target container platform (default: the project's
+                ``repropack.yml``, then ``linux/amd64``).
+            record: Execute the steps on this machine, in a scratch copy, and
+                store the files they produce as the expected outputs.
         """
         self.project_path = project_path.resolve()
         self.output_path = output_path.resolve()
@@ -164,6 +208,9 @@ class CaptureOrchestrator:
         self.data_refs = data_refs or {}
         self.allow_secrets = allow_secrets
         self.platform = platform
+        self.record = record
+        self._warnings: list[str] = []
+        self._custom_dockerfile: str | None = None
         self._env_type: EnvType | None = None
         self._lockfile_path: Path | None = None
         self._r_renv_path: Path | None = None
@@ -195,12 +242,22 @@ class CaptureOrchestrator:
                 console=console,
             ) as progress:
                 self._user_manifest = self._load_user_manifest()
+                self.platform = self._resolve_platform()
                 self._git_info = get_git_info(self.project_path)
                 self._env_type = self._detect_environment(progress)
                 self._lockfile_path = self._generate_lockfile(progress)
                 self._detect_extra_languages()
                 self._select_files()
                 manifest = self._build_manifest()
+            if self.record:
+                self._record_outputs(manifest)
+            else:
+                manifest.output_hashes = self._hash_existing_outputs(manifest)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
                 dockerfile_content = self._generate_dockerfile(progress, manifest)
                 file_hashes = self._compute_hashes(progress)
                 provenance = self._build_provenance(
@@ -215,7 +272,14 @@ class CaptureOrchestrator:
                     provenance=provenance,
                 )
 
-        console.print(f"[bold green]Package generated:[/bold green] {self.output_path}")
+        self._collect_final_warnings(manifest)
+        for warning in self._warnings:
+            console.print("[yellow]⚠[/yellow]", Text(warning))
+        console.print(
+            "[bold green]Package generated:[/bold green]",
+            Text(str(self.output_path)),
+            soft_wrap=True,
+        )
         return self.output_path
 
     # ------------------------------------------------------------------
@@ -253,21 +317,96 @@ class CaptureOrchestrator:
         # Generate lockfiles into the orchestrator's temp dir so we never
         # write artifacts back into the user's project directory.
         assert self._workdir is not None
-        if self._env_type is not None:
-            if self._env_type.value in ("pip", "poetry"):
-                # Poetry resolves into a pip-compatible environment, so a
-                # pip lockfile captures the installed packages either way.
-                lockfile_path = generate_pip_lock(
-                    self.project_path, self._workdir / "requirements.lock"
+        platform = self.platform or DEFAULT_PLATFORM
+        # `jupyter execute` needs a runner the project rarely declares.
+        extras = ["nbclient", "ipykernel"] if self._uses_notebooks() else []
+        declared = (
+            self._user_manifest.environment.python_requirements
+            if self._user_manifest
+            else None
+        )
+        if self._env_type is EnvType.CONDA:
+            lockfile_path = generate_conda_lock(
+                self.project_path,
+                self._workdir / "environment.lock.yml",
+                platform=platform,
+                warnings=self._warnings,
+            )
+            if extras:
+                self._warnings.append(
+                    "Notebook steps need 'nbclient' and 'ipykernel' in environment.yml"
                 )
-            elif self._env_type.value == "conda":
-                lockfile_path = generate_conda_lock(
-                    self.project_path, self._workdir / "conda-lock.yml"
+        elif self._env_type in (EnvType.PIP, EnvType.POETRY) or extras or declared:
+            source = self.project_path / declared if declared else None
+            if source is not None and not source.is_file():
+                raise FileNotFoundError(
+                    f"python_requirements not found in the project: {declared}"
                 )
+            lockfile_path = generate_pip_lock(
+                self.project_path,
+                self._workdir / "requirements.lock",
+                python_version=self._python_version(),
+                platform=platform,
+                source=source,
+                extra_requirements=extras,
+                warnings=self._warnings,
+            )
         progress.update(task, completed=True)
         if lockfile_path:
             console.print(f"[green]Lockfile:[/green] {lockfile_path.name}")
         return lockfile_path
+
+    def _uses_notebooks(self) -> bool:
+        """Whether any step will execute a Jupyter notebook."""
+        if self._user_manifest is not None and self._user_manifest.steps:
+            return any(
+                "jupyter execute" in (step.command or "")
+                for step in self._user_manifest.steps
+            )
+        return any(self.project_path.glob("*.ipynb"))
+
+    def _python_version(self) -> str:
+        """Python version of the container: the base image's, else the host's."""
+        image = self.base_image_override
+        if image is None and self._user_manifest is not None:
+            image = self._user_manifest.environment.base_image
+        match = re.match(r"(?:docker\.io/)?(?:library/)?python:(3\.\d+)", image or "")
+        return match.group(1) if match else get_python_version(self.project_path)
+
+    def _resolve_platform(self) -> str:
+        """Resolve the target platform: CLI, then user manifest, then default."""
+        if self.platform:
+            return self.platform
+        if self._user_manifest is not None:
+            return self._user_manifest.environment.platform
+        return DEFAULT_PLATFORM
+
+    def _default_base_image(self) -> str:
+        """Pick an official image that matches the detected languages.
+
+        A pure R or Julia project gets the image of the exact version in its
+        lockfile; everything else starts from the project's Python version.
+        """
+        if self._env_type is EnvType.CONDA:
+            return CONDA_IMAGE
+        needs_python = self._lockfile_path is not None or any(
+            self.project_path.glob("*.py")
+        )
+        if not needs_python and not (self._r_renv_path and self._julia_project_path):
+            if self._r_renv_path:
+                version = r_version(self._r_renv_path)
+                if version:
+                    return f"rocker/r-ver:{version}"
+            if self._julia_project_path:
+                version = julia_version(self.project_path)
+                if version:
+                    return f"julia:{version}"
+        if self._r_renv_path:
+            self._warnings.append(
+                "R is installed from the distribution, so its version may differ "
+                "from renv.lock; use --base-image rocker/r-ver:<version> to pin it"
+            )
+        return f"python:{self._python_version()}-slim"
 
     def _detect_extra_languages(self) -> None:
         """Detect non-Python language ecosystems (R, Julia) in the project."""
@@ -287,22 +426,149 @@ class CaptureOrchestrator:
         When a project ships its own manifest, its steps, authors, description
         and environment hints take precedence over auto-inference.
 
+        ``metadata`` and ``environment`` may be omitted; ReproPack fills them in.
+
         Returns:
-            The parsed manifest, or ``None`` if absent or invalid.
+            The parsed manifest, or ``None`` if absent.
+
+        Raises:
+            ValueError: If the file is invalid. Silently ignoring it would
+                package something other than what the author asked for.
         """
         manifest_path = self.project_path / "repropack.yml"
         if not manifest_path.exists():
             return None
         try:
-            manifest = ReproPackManifest.from_file(manifest_path)
-        except Exception as exc:  # noqa: BLE001 - tolerate a malformed file
-            console.print(f"[yellow]Ignoring invalid repropack.yml:[/yellow] {exc}")
-            return None
+            data = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+            if not isinstance(data, dict):
+                raise ValueError("expected a mapping at the top level")
+            data["metadata"] = data.get("metadata") or {}
+            data["metadata"].setdefault("name", self.project_path.name)
+            data["environment"] = data.get("environment") or {}
+            data["environment"].setdefault("base_image", _AUTO)
+            manifest = ReproPackManifest.model_validate(data)
+        except (ValueError, AttributeError, yaml.YAMLError) as exc:
+            raise ValueError(f"Invalid repropack.yml: {exc}") from exc
         console.print(
             "[green]Using project repropack.yml[/green] "
             f"({len(manifest.steps)} declared step(s))"
         )
         return manifest
+
+    def _relative_output(self) -> str:
+        """The output path relative to the project (empty when outside)."""
+        if self.output_path.is_relative_to(self.project_path):
+            return self.output_path.relative_to(self.project_path).as_posix()
+        return ""
+
+    def _hash_existing_outputs(self, manifest: ReproPackManifest) -> dict[str, str]:
+        """Hash the declared outputs present in the project, ignored or not."""
+        return {
+            rel: sha256_file(self.project_path / rel)
+            for step in manifest.steps
+            if step.type == StepType.AUTOMATIC
+            for out in step.outputs
+            if out.strip("./")
+            for rel in files_under(self.project_path, out)
+        }
+
+    def _record_outputs(self, manifest: ReproPackManifest) -> None:
+        """Run the automatic steps in a scratch copy and record what they write."""
+        from repropack.core.run import record_steps
+
+        assert self._workdir is not None
+        scratch = self._workdir / "record"
+        for rel in [*self._included_files, *self._excluded_files]:
+            src = self.project_path / rel
+            if src.exists():
+                dst = scratch / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        scratch.mkdir(exist_ok=True)
+        console.print("[bold]Recording outputs[/bold] (running steps on this machine)")
+        manifest.output_hashes = record_steps(
+            manifest, scratch, python=project_python(self.project_path)
+        )
+        if not manifest.output_hashes:
+            self._warnings.append("--record: the steps did not write any file")
+
+    def _collect_final_warnings(self, manifest: ReproPackManifest) -> None:
+        """Surface anything that will hurt the reproduction later."""
+        automatic = [s for s in manifest.steps if s.type == StepType.AUTOMATIC]
+        if not automatic:
+            self._warnings.append(
+                "No reproduction steps found; declare them in repropack.yml"
+            )
+        elif not manifest.output_hashes:
+            self._warnings.append(
+                "No expected outputs stored, so 'run --strict' cannot verify this "
+                "package; declare step outputs in repropack.yml or use --record"
+            )
+        if "@sha256:" not in manifest.environment.base_image:
+            self._warnings.append(
+                f"Base image digest could not be resolved for "
+                f"{manifest.environment.base_image}; the image is not frozen"
+            )
+        if self._env_type is EnvType.UNKNOWN and any(self.project_path.glob("*.py")):
+            self._warnings.append(
+                "No dependency file found (requirements.txt, pyproject.toml, ...); "
+                "only the Python standard library will be available"
+            )
+        if (
+            self._julia_project_path
+            and not manifest.environment.julia_manifest
+            and load_toml(self._julia_project_path).get("deps")
+        ):
+            self._warnings.append(
+                "Julia project without Manifest.toml: package versions are not "
+                "frozen. Run Pkg.instantiate() and capture again"
+            )
+        packaged = {*self._included_files, *self._excluded_files}
+        produced = [out for step in manifest.steps for out in step.outputs]
+        for step in manifest.steps:
+            for inp in step.inputs:
+                available = any(is_under(f, inp) for f in packaged)
+                generated = any(is_under(inp, o) or is_under(o, inp) for o in produced)
+                if not available and not generated:
+                    self._warnings.append(
+                        f"Input of step '{step.id}' is not in the package: {inp}"
+                    )
+        for rel in self._excluded_files:
+            if rel not in self.data_refs:
+                self._warnings.append(
+                    f"{rel} was excluded and has no --data-ref, so nobody else can "
+                    "obtain it"
+                )
+
+    def _ignored_inputs(self, selected: set[str]) -> set[str]:
+        """Find declared inputs that the project's ignore files would drop.
+
+        Datasets are routinely git-ignored; a package without them cannot run.
+        Inputs produced by a previous step are left out: they are regenerated.
+        """
+        if self._user_manifest is None:
+            return set()
+        steps = topological_order(self._user_manifest.steps)
+        candidates = (
+            set(list_project_files(self.project_path, use_ignore_files=False))
+            - selected
+        )
+        rescued: set[str] = set()
+        produced: list[str] = []
+        for step in steps:
+            rescued |= {
+                rel
+                for rel in candidates
+                if any(is_under(rel, inp) for inp in step.inputs)
+                and not any(is_under(rel, out) for out in produced)
+            }
+            produced += step.outputs
+        if rescued:
+            console.print(
+                f"[green]Including {len(rescued)} git-ignored file(s)[/green] "
+                "declared as step inputs"
+            )
+        return rescued
 
     def _select_files(self) -> None:
         """Partition project files into included, excluded data and secrets.
@@ -312,7 +578,13 @@ class CaptureOrchestrator:
         declared as external ``data_refs`` are always excluded. Files flagged
         as secrets are dropped from the package unless ``allow_secrets`` is set.
         """
-        all_files = list_project_files(self.project_path)
+        files = set(list_project_files(self.project_path))
+        generated = set()
+        if self._lockfile_path is not None:
+            generated.add(self._lockfile_path.name)  # replaced by the fresh lock
+        files |= self._ignored_inputs(files)
+        files.discard(self._relative_output())
+        all_files = sorted(files - generated)
 
         self._secret_files = (
             [] if self.allow_secrets else scan_secrets(self.project_path, all_files)
@@ -375,34 +647,43 @@ class CaptureOrchestrator:
                 git=self._git_info,
             )
 
-        env_type_value = self._env_type.value if self._env_type else "unknown"
         python_req: str | None = None
         conda_env: str | None = None
 
         if self._lockfile_path:
-            if env_type_value in ("pip", "poetry"):
-                python_req = self._lockfile_path.name
-            elif env_type_value == "conda":
+            if self._env_type is EnvType.CONDA:
                 conda_env = self._lockfile_path.name
-
-        # Fallback to requirements.txt if no lockfile was produced
-        if not python_req and (self.project_path / "requirements.txt").exists():
-            python_req = "requirements.txt"
+                if (self.project_path / "requirements.txt").exists():
+                    python_req = "requirements.txt"  # pip extras on top of conda
+            else:
+                python_req = self._lockfile_path.name
 
         # Resolve base image with digest. Precedence: --base-image override,
         # then a user manifest's base image, then the default.
         if self.base_image_override:
             base_image = self.base_image_override
-        elif user is not None:
+        elif user is not None and user.environment.base_image != _AUTO:
             base_image = user.environment.base_image
         else:
-            base_image = "python:3.11-slim"
-        resolved_image = get_base_image_digest(base_image)
+            base_image = self._default_base_image()
+        platform = self.platform or DEFAULT_PLATFORM
+        resolved_image = get_base_image_digest(base_image, platform)
 
         if user is not None and user.environment.system_packages:
             system_packages = user.environment.system_packages
         else:
             system_packages = self._infer_system_packages()
+        if (
+            self._lockfile_path is not None
+            and "git+" in self._lockfile_path.read_text(encoding="utf-8")
+            and "git" not in system_packages
+        ):
+            system_packages = sorted([*system_packages, "git"])
+
+        custom_dockerfile = user.environment.custom_dockerfile if user else None
+        if custom_dockerfile:
+            path = safe_join(self.project_path, custom_dockerfile)
+            self._custom_dockerfile = path.read_text(encoding="utf-8")
 
         environment = EnvironmentSpec(
             base_image=resolved_image,
@@ -410,15 +691,20 @@ class CaptureOrchestrator:
             conda_environment=conda_env,
             r_renv="renv.lock" if self._r_renv_path else None,
             julia_project="Project.toml" if self._julia_project_path else None,
+            julia_manifest=(self.project_path / "Manifest.toml").exists(),
+            julia_version=julia_version(self.project_path),
             system_packages=system_packages,
-            platform=self.platform,
+            platform=platform,
+            custom_dockerfile=custom_dockerfile,
         )
 
-        steps = list(user.steps) if user is not None else self._infer_steps()
+        steps = list(user.steps) if user and user.steps else self._infer_steps()
         if self.extra_steps:
             steps.extend(self.extra_steps)
 
         return ReproPackManifest(
+            repropack_version=FORMAT_VERSION,
+            extra=user.extra if user is not None else {},
             metadata=metadata,
             environment=environment,
             steps=steps,
@@ -429,7 +715,7 @@ class CaptureOrchestrator:
     ) -> str:
         """Generate the strict Dockerfile content."""
         task = progress.add_task("Generating Dockerfile...", total=None)
-        content = generate_dockerfile(
+        content = self._custom_dockerfile or generate_dockerfile(
             env=manifest.environment,
             project_files=self._included_files,
             pip_require_hashes=self._pip_require_hashes(manifest),
@@ -447,11 +733,9 @@ class CaptureOrchestrator:
         req = manifest.environment.python_requirements
         if not req:
             return False
-        if self._lockfile_path is not None and req == self._lockfile_path.name:
-            candidate = self._lockfile_path
-        else:
-            candidate = self.project_path / req
-        return lockfile_has_hashes(candidate)
+        return self._lockfile_path is not None and lockfile_has_hashes(
+            self._lockfile_path
+        )
 
     def _build_provenance(
         self,
@@ -472,7 +756,7 @@ class CaptureOrchestrator:
         hashes: dict[str, str] = {}
         for rel_path in self._included_files:
             src = self.project_path / rel_path
-            hashes[rel_path] = _file_hash(src)
+            hashes[rel_path] = sha256_file(src)
         progress.update(task, completed=True)
         console.print(f"[green]Hashed {len(hashes)} files[/green]")
         return hashes
@@ -497,9 +781,6 @@ class CaptureOrchestrator:
                 dst = staging / "project" / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-
-            # 2. Save manifest (now includes file_hashes)
-            manifest.to_file(staging / "repropack.yml")
 
             # 3. Save Dockerfile
             (staging / "Dockerfile").write_text(dockerfile_content, encoding="utf-8")
@@ -528,6 +809,19 @@ class CaptureOrchestrator:
             # 5. Stage dependency artifacts (lockfiles, renv.lock, Julia files)
             self._stage_dependency_files(staging)
 
+            # 5b. Save the manifest last: it seals every generated artifact.
+            manifest.artifact_hashes = {
+                path.relative_to(staging).as_posix(): sha256_file(path)
+                for path in sorted(staging.rglob("*"))
+                if path.is_file()
+                and not (
+                    path.relative_to(staging).parts[0] == "project"
+                    and path.relative_to(staging / "project").as_posix()
+                    in manifest.file_hashes
+                )
+            }
+            manifest.to_file(staging / "repropack.yml")
+
             # 6. Create the .rpk as a byte-reproducible archive.
             write_deterministic_zip(staging, self.output_path)
 
@@ -545,6 +839,7 @@ class CaptureOrchestrator:
             staging: Root of the staging directory.
         """
         project_root = staging / "project"
+        project_root.mkdir(exist_ok=True)
 
         # Python / Conda lockfile
         if self._lockfile_path and self._lockfile_path.exists():
@@ -573,7 +868,8 @@ class CaptureOrchestrator:
         - MATLAB/Octave scripts: ``*.m``
         - Shell scripts: ``*.sh``
         - CMake projects: ``CMakeLists.txt``
-        - Makefile targets
+        - The default Makefile target
+        - Numbered scripts, and a single ``main.py``-style entry point
 
         Every inferred step is tagged with its :attr:`Step.language`.
         """
@@ -583,9 +879,36 @@ class CaptureOrchestrator:
             ("train", ["train.py", "entrenar.py", "02_train.py"]),
             ("evaluate", ["evaluate.py", "evaluar.py", "03_evaluate.py"]),
         ]
+        entry_points = ["main.py", "run.py", "analysis.py", "analisis.py"]
+
+        # Numbered scripts ("01_clean.py", "02-fit.R") spell out their own order.
+        numbered = sorted(
+            (
+                path
+                for path in self.project_path.iterdir()
+                if path.is_file()
+                and path.suffix in _RUNNERS
+                and re.match(r"\d+[_\-. ]", path.name)
+            ),
+            key=lambda p: (int(re.match(r"\d+", p.name).group()), p.name),  # type: ignore[union-attr]
+        )
+        for path in numbered:
+            runner, language = _RUNNERS[path.suffix]
+            steps.append(
+                Step(
+                    id=f"{language}_{path.stem}",
+                    type=StepType.AUTOMATIC,
+                    command=f"{runner} {shlex.quote(path.name)}",
+                    description=f"Detected numbered script: {path.name}",
+                    language=language,
+                )
+            )
+        taken = {path.name for path in numbered}
 
         for step_id, filenames in candidates:
             for fname in filenames:
+                if fname in taken:
+                    continue
                 if (self.project_path / fname).exists():
                     steps.append(
                         Step(
@@ -598,13 +921,28 @@ class CaptureOrchestrator:
                     )
                     break
 
+        if not steps:
+            # No conventional pipeline: fall back to a single entry point.
+            for fname in entry_points:
+                if (self.project_path / fname).exists():
+                    steps.append(
+                        Step(
+                            id=Path(fname).stem,
+                            type=StepType.AUTOMATIC,
+                            command=f"python {fname}",
+                            description=f"Detected entry point: {fname}",
+                            language="python",
+                        )
+                    )
+                    break
+
         # Jupyter notebooks
         for notebook in sorted(self.project_path.glob("*.ipynb")):
             steps.append(
                 Step(
                     id=f"jupyter_{notebook.stem}",
                     type=StepType.AUTOMATIC,
-                    command=f"jupyter execute {notebook.name}",
+                    command=f"jupyter execute {shlex.quote(notebook.name)}",
                     description=f"Detected Jupyter notebook: {notebook.name}",
                     language="python",
                 )
@@ -612,11 +950,13 @@ class CaptureOrchestrator:
 
         # R scripts
         for r_script in sorted(self.project_path.glob("*.R")):
+            if r_script.name in taken:
+                continue
             steps.append(
                 Step(
                     id=f"r_{r_script.stem}",
                     type=StepType.AUTOMATIC,
-                    command=f"Rscript {r_script.name}",
+                    command=f"Rscript {shlex.quote(r_script.name)}",
                     description=f"Detected R script: {r_script.name}",
                     language="r",
                 )
@@ -624,11 +964,13 @@ class CaptureOrchestrator:
 
         # Julia scripts
         for jl_script in sorted(self.project_path.glob("*.jl")):
+            if jl_script.name in taken:
+                continue
             steps.append(
                 Step(
                     id=f"julia_{jl_script.stem}",
                     type=StepType.AUTOMATIC,
-                    command=f"julia --project=. {jl_script.name}",
+                    command=f"julia --project=. {shlex.quote(jl_script.name)}",
                     description=f"Detected Julia script: {jl_script.name}",
                     language="julia",
                 )
@@ -640,7 +982,7 @@ class CaptureOrchestrator:
                 Step(
                     id=f"octave_{m_script.stem}",
                     type=StepType.AUTOMATIC,
-                    command=f"octave --no-gui {m_script.name}",
+                    command=f"octave --no-gui {shlex.quote(m_script.name)}",
                     description=f"Detected MATLAB/Octave script: {m_script.name}",
                     language="octave",
                 )
@@ -648,11 +990,13 @@ class CaptureOrchestrator:
 
         # Shell scripts
         for sh_script in sorted(self.project_path.glob("*.sh")):
+            if sh_script.name in taken:
+                continue
             steps.append(
                 Step(
                     id=f"shell_{sh_script.stem}",
                     type=StepType.AUTOMATIC,
-                    command=f"bash {sh_script.name}",
+                    command=f"bash {shlex.quote(sh_script.name)}",
                     description=f"Detected shell script: {sh_script.name}",
                     language="shell",
                 )
@@ -683,14 +1027,22 @@ class CaptureOrchestrator:
         # Makefile targets
         makefile = self.project_path / "Makefile"
         if makefile.exists():
+            # Only the default goal: running every target would also run
+            # "clean", "install" and the like.
             targets = _parse_makefile_targets(makefile)
-            for target in targets:
+            goals = ["all"] if "all" in targets else targets[:1]
+            if "all" not in targets:
+                # A default goal that only compiles still needs running.
+                goals += [
+                    t for t in ("run", "reproduce") if t in targets and t not in goals
+                ]
+            for goal in goals:
                 steps.append(
                     Step(
-                        id=f"make_{target}",
+                        id=f"make_{goal}",
                         type=StepType.AUTOMATIC,
-                        command=f"make {target}",
-                        description=f"Detected Makefile target: {target}",
+                        command=f"make {goal}",
+                        description=f"Detected Makefile target: {goal}",
                         language="make",
                     )
                 )
@@ -707,9 +1059,11 @@ class CaptureOrchestrator:
             Sorted list of system package names (possibly empty).
         """
         packages: set[str] = set()
+        # Only packaged files count (not, say, headers inside a virtualenv).
+        names = [Path(rel).name for rel in self._included_files]
 
         def _has(*patterns: str) -> bool:
-            return any(next(self.project_path.rglob(pat), None) for pat in patterns)
+            return any(fnmatch(name, pat) for name in names for pat in patterns)
 
         # C / C++ sources or a build system that drives a compiler
         if (
@@ -748,7 +1102,8 @@ def capture_project(
     data_threshold_mb: float = 50.0,
     data_refs: dict[str, str] | None = None,
     allow_secrets: bool = False,
-    platform: str = "linux/amd64",
+    platform: str | None = None,
+    record: bool = False,
 ) -> Path:
     """Capture a complete project into a ``.rpk`` package.
 
@@ -765,6 +1120,7 @@ def capture_project(
         data_refs: Mapping of path to external data source.
         allow_secrets: Keep files flagged as secrets instead of excluding them.
         platform: Target container platform recorded for reproducible builds.
+        record: Run the steps now and store what they produce as expected outputs.
 
     Returns:
         Path to the generated ``.rpk`` file.
@@ -780,6 +1136,7 @@ def capture_project(
         data_refs=data_refs,
         allow_secrets=allow_secrets,
         platform=platform,
+        record=record,
     )
     return orchestrator.run()
 
@@ -787,20 +1144,6 @@ def capture_project(
 # ------------------------------------------------------------------
 # Utilities
 # ------------------------------------------------------------------
-
-
-def _file_hash(path: Path) -> str:
-    """Calculate SHA256 of a file.
-
-    Args:
-        path: File path.
-
-    Returns:
-        Hexadecimal SHA256 digest.
-    """
-    h = hashlib.sha256()
-    h.update(path.read_bytes())
-    return h.hexdigest()
 
 
 def _parse_makefile_targets(path: Path) -> list[str]:

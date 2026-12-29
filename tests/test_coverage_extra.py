@@ -67,7 +67,7 @@ class TestValidateResidual:
         manifest.file_hashes = {"ghost.py": "a" * 64}
         rpk = _write_rpk(tmp_path, manifest, project_files={"main.py": "x\n"})
         result = validate_package(rpk)
-        assert any("missing file ghost.py" in e for e in result.errors)
+        assert any("missing file project/ghost.py" in e for e in result.errors)
 
     def test_unexpected_validation_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -100,7 +100,7 @@ class TestRunResidual:
         with zipfile.ZipFile(rpk, "r") as zf:
             zf.extractall(extract)
         rep = Reproducer(rpk)
-        with pytest.raises(ValueError, match="missing file ghost.py"):
+        with pytest.raises(ValueError, match="missing file project/ghost.py"):
             rep._validate_package(extract)
 
     def test_select_backend_docker_requested_missing(
@@ -131,7 +131,8 @@ class TestRunResidual:
     def test_verify_outputs_no_declared(self, tmp_path: Path) -> None:
         manifest = _manifest()  # step has no outputs
         rep = Reproducer(tmp_path / "x.rpk", strict=True)
-        rep._verify_outputs(manifest, tmp_path)  # prints "nothing to verify"
+        with pytest.raises(RuntimeError, match="nothing can be verified"):
+            rep._verify_outputs(manifest, tmp_path)
 
     def test_manual_step_with_outputs(self, tmp_path: Path) -> None:
         manifest = ReproPackManifest(
@@ -173,7 +174,7 @@ class TestRunResidual:
         )
         rep = Reproducer(rpk, lite=True)
         rep.run()
-        assert any("differ from lockfile" in line for line in rep._report_lines)
+        assert any("mismatch(es) vs lockfile" in line for line in rep._report_lines)
 
 
 # =====================================================================
@@ -237,13 +238,9 @@ class TestCaptureCondaRequirementsFallback:
     ) -> None:
         monkeypatch.setattr(
             "repropack.core.capture.get_base_image_digest",
-            lambda img: f"{img}@sha256:fake",
+            lambda img, *_: f"{img}@sha256:fake",
         )
-        # Make conda lock generation a no-op that returns None so the
-        # requirements.txt fallback path is exercised.
-        monkeypatch.setattr(
-            "repropack.core.capture.generate_conda_lock", lambda *a, **k: None
-        )
+        # pip requirements are installed on top of the conda environment.
         from repropack.core.capture import capture_project
 
         project = tmp_path / "conda_proj"
@@ -296,7 +293,7 @@ class TestSmallBranches:
     def test_registry_api_no_tag(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from repropack.core import docker_generator as dg
 
-        payload = '{"images": [{"digest": "sha256:zzz"}]}'
+        payload = '{"digest": "sha256:zzz"}'
 
         class _Resp:
             def __enter__(self) -> _Resp:
@@ -323,33 +320,6 @@ class TestSmallBranches:
         )
         # requirements.lock copied once (in the deps block), not again below.
         assert text.count("requirements.lock /workspace/requirements.lock") == 1
-
-    def test_conda_lock_tool_raises_then_export(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import subprocess
-
-        from repropack.utils import environment as env_mod
-
-        monkeypatch.setattr(env_mod, "_command_exists", lambda cmd: cmd == "conda-lock")
-
-        calls = {"n": 0}
-
-        def _run(cmd: Any, **k: Any) -> Any:
-            calls["n"] += 1
-            if calls["n"] == 1:  # conda-lock invocation fails
-                raise subprocess.CalledProcessError(1, "conda-lock")
-
-            class _R:
-                stdout = "name: base\n"
-                stderr = ""
-                returncode = 0
-
-            return _R()
-
-        monkeypatch.setattr(env_mod.subprocess, "run", _run)
-        out = env_mod.generate_conda_lock(tmp_path, tmp_path / "c.yml")
-        assert "name: base" in out.read_text()
 
     def test_mermaid_has_association_edge(self) -> None:
         from repropack.core.provenance import ProvenanceGraph

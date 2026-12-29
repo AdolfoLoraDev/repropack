@@ -1,4 +1,4 @@
-.PHONY: install test lint format clean build publish
+.PHONY: install test test-containers lint format clean build publish
 
 install:
 	pip install -e ".[dev]"
@@ -6,6 +6,9 @@ install:
 
 test:
 	pytest -v --cov=src/repropack --cov-report=term-missing --cov-report=xml --cov-report=html
+
+test-containers:
+	pytest -m "docker or apptainer" -v -rs --no-cov
 
 lint:
 	ruff check src tests

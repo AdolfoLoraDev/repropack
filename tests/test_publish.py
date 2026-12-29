@@ -79,7 +79,7 @@ class TestPublish:
         import repropack.core.capture as cap
 
         orig = cap.get_base_image_digest
-        cap.get_base_image_digest = lambda img: f"{img}@sha256:fake"  # type: ignore[assignment]
+        cap.get_base_image_digest = lambda img, *_: f"{img}@sha256:fake"  # type: ignore[assignment]
         try:
             capture_project(project, output)
         finally:

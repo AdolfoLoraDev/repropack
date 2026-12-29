@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from repropack.core.install_plan import install_plan, runtime_environment
 from repropack.core.manifest import EnvironmentSpec
 
 # Default base image. The digest is resolved at capture time via
@@ -40,14 +41,15 @@ def _inspect_with_docker(image: str) -> str | None:
             check=True,
         )
         digest = result.stdout.strip()
-        if digest and "@sha256:" in digest:
-            return digest
+        if "@sha256:" in digest:
+            # Keep the tag: it documents the version next to the digest.
+            return f"{image}@{digest.split('@', 1)[1]}"
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     return None
 
 
-def _inspect_via_registry_api(image: str) -> str | None:
+def _inspect_via_registry_api(image: str, platform: str = "linux/amd64") -> str | None:
     """Query Docker Hub API for the digest of a public image.
 
     Supports ``library/<image>:<tag>`` and ``<user>/<image>:<tag>``.
@@ -57,10 +59,12 @@ def _inspect_via_registry_api(image: str) -> str | None:
     if "@sha256:" in image:
         return image  # Already pinned
 
-    if ":" in image:
-        name, tag = image.rsplit(":", 1)
-    else:
+    name, sep, tag = image.rpartition(":")
+    if not sep or "/" in tag:  # no tag (the colon, if any, is a registry port)
         name, tag = image, "latest"
+    host = name.split("/", 1)[0]
+    if "/" in name and ("." in host or ":" in host or host == "localhost"):
+        return None  # not hosted on Docker Hub
 
     # Normalize namespace
     repo = f"library/{name}" if "/" not in name else name
@@ -72,10 +76,17 @@ def _inspect_via_registry_api(image: str) -> str | None:
         with urllib.request.urlopen(url, timeout=10) as resp:  # noqa: S310
             data = json.loads(resp.read().decode("utf-8"))
 
-        images = data.get("images", [])
-        if images:
-            digest = images[0].get("digest", "")
-            if digest.startswith("sha256:"):
+        # Prefer the multi-arch index digest (valid for any --platform); fall
+        # back to the entry for the requested architecture.
+        arch = platform.split("/")[1] if "/" in platform else platform
+        candidates = [data.get("digest")]
+        candidates += [
+            entry.get("digest")
+            for entry in data.get("images", [])
+            if entry.get("architecture") == arch
+        ]
+        for digest in candidates:
+            if digest and digest.startswith("sha256:"):
                 return f"{name}:{tag}@{digest}"
     except Exception:  # noqa: BLE001,S110
         pass
@@ -83,7 +94,7 @@ def _inspect_via_registry_api(image: str) -> str | None:
     return None
 
 
-def get_base_image_digest(image: str) -> str:
+def get_base_image_digest(image: str, platform: str = "linux/amd64") -> str:
     """Resolve the SHA256 digest for a Docker base image.
 
     Tries, in order:
@@ -93,6 +104,7 @@ def get_base_image_digest(image: str) -> str:
 
     Args:
         image: Docker image reference, e.g. ``python:3.11-slim``.
+        platform: Target platform, e.g. ``linux/arm64``.
 
     Returns:
         Image string with digest when available.
@@ -106,7 +118,7 @@ def get_base_image_digest(image: str) -> str:
         return digest
 
     # 2. Registry API fallback
-    digest = _inspect_via_registry_api(image)
+    digest = _inspect_via_registry_api(image, platform)
     if digest:
         return digest
 
@@ -135,169 +147,44 @@ def generate_dockerfile(
 ) -> str:
     """Generate a strict Dockerfile from a specification.
 
-    The Dockerfile includes:
-    - Base image with SHA256 digest.
-    - System package installation.
-    - Lockfile and requirement copying.
-    - Installation with --require-hashes when possible.
-    - Project code copying.
-    - Generic entrypoint.
+    Dependencies are installed outside ``workdir`` because ``repropack run``
+    bind-mounts the project over it. The project is copied with a single
+    ``COPY`` (one per file would hit Docker's layer limit).
 
     Args:
         env: Environment specification.
         workdir: Working directory inside the container.
-        project_files: List of relative paths to copy into the container.
-        pip_require_hashes: Pass ``--require-hashes`` to pip (only valid when the
-            lockfile contains ``--hash=`` entries; otherwise pip refuses).
+        project_files: Relative paths shipped in the build context.
+        pip_require_hashes: Pass ``--require-hashes`` to pip (only valid when
+            every requirement in the lockfile is hashed).
 
     Returns:
         Dockerfile content as a string.
     """
-    lines: list[str] = [
-        f"FROM {env.base_image}",
-        "",
-        "# Avoid interactive prompts during installation",
-        "ENV DEBIAN_FRONTEND=noninteractive",
-        "",
-        "# Determinism: pin hash seed, timezone and locale for reproducibility",
-        "ENV PYTHONHASHSEED=0 \\",
-        "    PYTHONDONTWRITEBYTECODE=1 \\",
-        "    TZ=UTC \\",
-        "    LC_ALL=C.UTF-8 \\",
-        "    LANG=C.UTF-8",
-        "",
-        "# Create non-root user for security",
-        "RUN groupadd -r repro && useradd -r -g repro repro",
-        "",
-        f"WORKDIR {workdir}",
-        "",
-    ]
+    lines = [f"FROM {env.base_image}", ""]
+    variables = runtime_environment(env, workdir, project_files)
+    lines.append("# Determinism: pin hash seed, timezone and locale")
+    lines += [f"ENV {key}={json.dumps(value)}" for key, value in variables.items()]
+    lines += ["", f"WORKDIR {workdir}", ""]
 
-    # System packages
-    if env.system_packages:
-        pkgs = " ".join(env.system_packages)
-        lines.extend(
-            [
-                "# Install system packages",
-                "RUN apt-get update && apt-get install -y --no-install-recommends \\",
-                f"    {pkgs} && \\",
-                "    rm -rf /var/lib/apt/lists/*",
-                "",
-            ]
-        )
-
-    # Python dependencies. Use --require-hashes only when the lockfile actually
-    # carries hashes (e.g. from pip-compile --generate-hashes); otherwise pip
-    # would refuse to install at all.
-    if env.python_requirements:
-        req_path = Path(env.python_requirements).name
-        if pip_require_hashes:
-            comment = "# Install Python dependencies with mandatory hashes"
-            install = (
-                "RUN pip install --no-cache-dir --require-hashes "
-                f"-r {workdir}/{req_path}"
-            )
-        else:
-            comment = "# Install Python dependencies"
-            install = f"RUN pip install --no-cache-dir -r {workdir}/{req_path}"
-        lines.extend(
-            [
-                comment,
-                _copy(env.python_requirements, f"{workdir}/{req_path}"),
-                install,
-                "",
-            ]
-        )
-
-    # Conda: environment.yml
-    if env.conda_environment:
-        conda_path = Path(env.conda_environment).name
-        lines.extend(
-            [
-                "# Install Conda environment",
-                _copy(env.conda_environment, f"{workdir}/{conda_path}"),
-                "RUN conda env update -n base -f "
-                f"{workdir}/{conda_path} && conda clean -afy",
-                "",
-            ]
-        )
-
-    # R ecosystem: install R + renv and restore the locked library
-    if env.r_renv:
-        renv_path = Path(env.r_renv).name
-        lines.extend(
-            [
-                "# Install R and restore the renv library",
-                "RUN apt-get update && apt-get install -y --no-install-recommends \\",
-                "    r-base && \\",
-                "    rm -rf /var/lib/apt/lists/*",
-                "RUN R -e \"install.packages('renv', repos='https://cloud.r-project.org')\"",  # noqa: E501
-                _copy(env.r_renv, f"{workdir}/{renv_path}"),
-                f"RUN R -e \"renv::restore(lockfile='{workdir}/{renv_path}')\"",
-                "",
-            ]
-        )
-
-    # Julia ecosystem: install Julia and instantiate the project
-    if env.julia_project:
-        proj_path = Path(env.julia_project).name
-        manifest_name = "Manifest.toml"
-        lines.extend(
-            [
-                "# Install Julia and instantiate the project",
-                "ENV JULIA_VERSION=1.10.4",
-                "RUN apt-get update && apt-get install -y --no-install-recommends \\",
-                "    curl ca-certificates && \\",
-                "    rm -rf /var/lib/apt/lists/* && \\",
-                "    curl -fsSL "
-                '"https://julialang-s3.julialang.org/bin/linux/x64/'
-                '${JULIA_VERSION%.*}/julia-${JULIA_VERSION}-linux-x86_64.tar.gz"'
-                " | tar -xz -C /opt && \\",
-                "    ln -s /opt/julia-${JULIA_VERSION}/bin/julia /usr/local/bin/julia",
-                _copy(env.julia_project, f"{workdir}/{proj_path}"),
-                _copy(manifest_name, f"{workdir}/{manifest_name}"),
-                f"RUN julia --project={workdir} -e " '"using Pkg; Pkg.instantiate()"',
-                "",
-            ]
-        )
-
-    # Copy project files (skip dependency artifacts already COPYed above to
-    # avoid duplicate COPY instructions).
-    if project_files:
-        already_copied = {
-            Path(p).name
-            for p in (
-                env.python_requirements,
-                env.conda_environment,
-                env.r_renv,
-                env.julia_project,
-                "Manifest.toml" if env.julia_project else None,
-            )
-            if p
-        }
-        lines.append("# Copy project files")
-        for f in project_files:
-            # Use normpath to avoid path issues
-            safe = Path(f).as_posix()
-            if Path(safe).name in already_copied:
-                continue
-            lines.append(_copy(safe, f"{workdir}/{safe}"))
+    for block in install_plan(env, workdir, pip_require_hashes):
+        lines.append(f"# {block.comment}")
+        lines += [_copy(src, dest) for src, dest in block.files]
+        lines += [f"RUN {command}" for command in block.commands]
         lines.append("")
 
-    # Permissions and user
-    lines.extend(
-        [
-            f"RUN chown -R repro:repro {workdir}",
-            "USER repro",
-            "",
-            f'ENV PYTHONPATH="{workdir}"',
-            "",
-            "# Entrypoint: manifest should define the CMD",
-            'CMD ["echo", "Use repropack run to execute the defined steps"]',
-        ]
-    )
+    if project_files:
+        lines += ["# Copy project files", _copy("./", f"{workdir}/"), ""]
 
-    return "\n".join(lines)
+    lines += [
+        "# Run unprivileged (repropack run maps this to the calling user)",
+        "RUN groupadd -r repro && useradd -r -g repro repro && "
+        f"chown -R repro:repro {workdir}",
+        "USER repro",
+        "",
+        'CMD ["echo", "Use repropack run to execute the defined steps"]',
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def write_dockerfile(content: str, path: Path) -> None:

@@ -22,7 +22,7 @@ def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Avoid network/docker calls when resolving base-image digests."""
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 

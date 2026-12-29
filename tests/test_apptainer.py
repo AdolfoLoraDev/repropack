@@ -18,7 +18,7 @@ def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Avoid network/docker calls when resolving base-image digests."""
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -33,13 +33,15 @@ class TestApptainerDefGeneration:
         )
         text = generate_apptainer_def(env, project_files=["train.py"])
         assert "Bootstrap: docker" in text
-        assert "From: python:3.11-slim@sha256:abc" in text
+        # Apptainer rejects references with both a tag and a digest.
+        assert "From: python@sha256:abc" in text
+        assert "# Base image: python:3.11-slim@sha256:abc" in text
         assert "%post" in text
         assert "%files" in text
         assert "%runscript" in text
         assert "pip install --no-cache-dir -r" in text
         assert "--require-hashes" not in text
-        assert "train.py /workspace/train.py" in text
+        assert "    . /workspace\n" in text
 
     def test_def_require_hashes(self) -> None:
         env = EnvironmentSpec(

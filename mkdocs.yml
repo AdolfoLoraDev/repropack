@@ -15,6 +15,7 @@ nav:
   - Quick-Start Tutorial: tutorial.md
   - Commands: commands.md
   - Plugins & Exporters: plugins.md
+  - For Reviewers: reviewers.md
 markdown_extensions:
   - admonition
   - pymdownx.highlight

@@ -35,6 +35,9 @@ _text = st.text(
 )
 
 
+_apt_names = st.from_regex(r"[a-z][a-z0-9.+-]{0,9}", fullmatch=True)
+
+
 @st.composite
 def _steps(draw: st.DrawFn) -> list[Step]:
     n = draw(st.integers(min_value=0, max_value=4))
@@ -50,7 +53,12 @@ def _steps(draw: st.DrawFn) -> list[Step]:
                 id=sid,
                 type=StepType.AUTOMATIC,
                 command=draw(_text),
-                inputs=draw(st.lists(_ids, max_size=3)),
+                inputs=draw(
+                    st.lists(
+                        st.from_regex(r"[a-z][a-z0-9.+-]{0,9}", fullmatch=True),
+                        max_size=3,
+                    )
+                ),
                 outputs=draw(st.lists(_ids, max_size=3)),
             )
         )
@@ -67,7 +75,7 @@ def _manifests(draw: st.DrawFn) -> ReproPackManifest:
         ),
         environment=EnvironmentSpec(
             base_image="python:3.11-slim@sha256:" + "a" * 64,
-            system_packages=draw(st.lists(_ids, max_size=3)),
+            system_packages=draw(st.lists(_apt_names, max_size=3)),
         ),
         steps=draw(_steps()),
     )

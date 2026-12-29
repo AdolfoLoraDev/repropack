@@ -20,13 +20,13 @@ A `.rpk` bundles everything needed to re-run an experiment:
 ## Install
 
 ```bash
-pip install repropack
+pip install repropack uv   # uv: hashed lockfiles (recommended)
 ```
 
 ## At a glance
 
 ```bash
-repropack capture --project ./my_experiment --output my_experiment.rpk
+repropack capture --project ./my_experiment --output my_experiment.rpk --record
 repropack inspect my_experiment.rpk
 repropack run my_experiment.rpk --strict
 ```

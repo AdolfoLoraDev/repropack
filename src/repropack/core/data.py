@@ -8,10 +8,14 @@ separately from the code package.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import re
+import shutil
+import urllib.request
 from pathlib import Path
 from typing import Any
+
+from repropack.utils.files import safe_join, sha256_file
 
 # Recognised external-reference URI schemes / prefixes.
 _KNOWN_SOURCES = ("http://", "https://", "doi:", "s3://", "dvc://", "zenodo:")
@@ -46,13 +50,6 @@ def is_external_reference(source: str) -> bool:
     return lowered.startswith(_KNOWN_SOURCES) or "doi.org" in lowered
 
 
-def _sha256(path: Path) -> str:
-    """Compute the SHA256 of a file."""
-    h = hashlib.sha256()
-    h.update(path.read_bytes())
-    return h.hexdigest()
-
-
 def build_data_manifest(
     project_path: Path,
     excluded_files: list[str],
@@ -81,7 +78,7 @@ def build_data_manifest(
         local = project_path / rel
         if local.exists() and local.is_file():
             entry["size_bytes"] = local.stat().st_size
-            entry["sha256"] = _sha256(local)
+            entry["sha256"] = sha256_file(local)
         source = data_refs.get(rel)
         if source:
             entry["source"] = source
@@ -122,6 +119,15 @@ def parse_data_refs(raw: list[str] | None) -> dict[str, str]:
     return refs
 
 
+def missing_datasets(manifest: dict[str, Any], project_dir: Path) -> list[str]:
+    """List declared datasets that are not present in the unpacked project."""
+    return [
+        entry["path"]
+        for entry in manifest.get("datasets", [])
+        if not safe_join(project_dir, entry["path"]).exists()
+    ]
+
+
 def save_data_manifest(manifest: dict[str, Any], path: Path) -> None:
     """Write the data manifest to disk as JSON."""
     path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -136,11 +142,39 @@ class DataFetchError(RuntimeError):
     """Raised when an external dataset cannot be fetched or verified."""
 
 
-def _resolve_url(source: str) -> str:
+# Zenodo DOIs and record URLs both end in the record number.
+_ZENODO_RECORD_RE = re.compile(
+    r"(?:zenodo\.org/(?:records?|deposit)/|zenodo\.)(\d+)/?$", re.IGNORECASE
+)
+
+
+def _zenodo_file_url(record: str, filename: str) -> str:
+    """Look up the download URL of ``filename`` in a Zenodo record."""
+    api = f"https://zenodo.org/api/records/{record}"
+    try:
+        with urllib.request.urlopen(api, timeout=30) as resp:  # noqa: S310
+            files = json.loads(resp.read().decode("utf-8")).get("files", [])
+    except (OSError, ValueError) as exc:
+        raise DataFetchError(f"Cannot read Zenodo record {record}: {exc}") from exc
+    names = [entry["key"] for entry in files]
+    if filename in names:
+        chosen = files[names.index(filename)]
+    elif len(files) == 1:
+        chosen = files[0]
+    else:
+        raise DataFetchError(
+            f"Zenodo record {record} has no file '{filename}' "
+            f"(available: {', '.join(names) or 'none'})"
+        )
+    return str(chosen["links"]["self"])
+
+
+def _resolve_url(source: str, filename: str = "") -> str:
     """Resolve an HTTP(S)-downloadable URL from a source reference.
 
     Args:
-        source: Source reference (URL, DOI, ...).
+        source: Source reference (URL, DOI, ``zenodo:<record>[/<file>]``).
+        filename: Name of the wanted file, used to pick it inside a record.
 
     Returns:
         An HTTP(S) URL.
@@ -149,6 +183,14 @@ def _resolve_url(source: str) -> str:
         DataFetchError: If no HTTP URL can be derived.
     """
     low = source.lower()
+    if low.startswith("zenodo:"):
+        record, _, name = source[len("zenodo:") :].partition("/")
+        if not record.isdigit():
+            raise DataFetchError(f"Malformed Zenodo reference: {source}")
+        return _zenodo_file_url(record, name or filename)
+    match = _ZENODO_RECORD_RE.search(source)
+    if match:
+        return _zenodo_file_url(match.group(1), filename)
     if low.startswith(("http://", "https://")):
         return source
     if low.startswith("doi:"):
@@ -160,11 +202,20 @@ def _resolve_url(source: str) -> str:
 
 def _download_http(url: str, target: Path, timeout: int = 60) -> None:
     """Download ``url`` to ``target`` over HTTP(S)."""
-    import urllib.request
-
     target.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
-        target.write_bytes(resp.read())
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+            content_type = str(resp.headers.get("Content-Type", ""))
+            wants_html = target.suffix.lower() in (".html", ".htm")
+            if content_type.startswith("text/html") and not wants_html:
+                raise DataFetchError(
+                    f"{url} returned a web page instead of a data file; declare a "
+                    "direct download link in --data-ref"
+                )
+            with target.open("wb") as out:
+                shutil.copyfileobj(resp, out)
+    except OSError as exc:
+        raise DataFetchError(f"Download failed for {url}: {exc}") from exc
 
 
 def _download_s3(source: str, target: Path) -> None:
@@ -214,11 +265,14 @@ def fetch_datasets(
         if not source:
             continue
         rel = entry["path"]
-        target = dest_dir / rel
+        try:
+            target = safe_join(dest_dir, rel)
+        except ValueError as exc:
+            raise DataFetchError(str(exc)) from exc
         source_type = entry.get("source_type", "unknown")
 
         if source_type in ("url", "zenodo", "doi"):
-            _download_http(_resolve_url(source), target)
+            _download_http(_resolve_url(source, Path(rel).name), target)
         elif source_type == "s3":
             _download_s3(source, target)
         elif source_type == "dvc":
@@ -230,8 +284,9 @@ def fetch_datasets(
 
         expected = entry.get("sha256")
         if verify and expected:
-            actual = _sha256(target)
+            actual = sha256_file(target)
             if actual != expected:
+                target.unlink()
                 raise DataFetchError(
                     f"Checksum mismatch for {rel}: expected {expected}, got {actual}"
                 )

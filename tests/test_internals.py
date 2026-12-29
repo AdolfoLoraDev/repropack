@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ from repropack.core.manifest import (
     StepType,
 )
 from repropack.utils import environment as env_mod
+from repropack.utils.lockfiles import lockfile_has_hashes
 
 
 class _FakeResult:
@@ -55,7 +55,7 @@ class TestDockerGeneratorHelpers:
             "run",
             lambda *a, **k: _FakeResult(stdout="python@sha256:deadbeef"),
         )
-        assert dg._inspect_with_docker("python:3.11") == "python@sha256:deadbeef"
+        assert dg._inspect_with_docker("python:3.11") == "python:3.11@sha256:deadbeef"
 
     def test_inspect_with_docker_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def _raise(*a: Any, **k: Any) -> None:
@@ -74,14 +74,19 @@ class TestDockerGeneratorHelpers:
 
     def test_get_digest_falls_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(dg, "_inspect_with_docker", lambda img: None)
-        monkeypatch.setattr(dg, "_inspect_via_registry_api", lambda img: None)
+        monkeypatch.setattr(dg, "_inspect_via_registry_api", lambda img, *_: None)
         assert dg.get_base_image_digest("python:3.11") == "python:3.11"
+        monkeypatch.setattr(dg, "_inspect_via_registry_api", lambda img, *_: "pinned")
+        assert dg.get_base_image_digest("python:3.11") == "pinned"
 
     def test_registry_api_already_pinned(self) -> None:
         assert dg._inspect_via_registry_api("x@sha256:a") == "x@sha256:a"
 
     def test_registry_api_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        payload = '{"images": [{"digest": "sha256:abc123"}]}'
+        payload = (
+            '{"images": [{"architecture": "s390x", "digest": "sha256:no"},'
+            '{"architecture": "amd64", "digest": "sha256:abc123"}]}'
+        )
 
         class _Resp:
             def __enter__(self) -> _Resp:
@@ -121,8 +126,8 @@ class TestApptainerConda:
             conda_environment="conda-lock.yml",
         )
         text = generate_apptainer_def(env, project_files=["run.py"])
-        assert "conda env update" in text
-        assert "run.py /workspace/run.py" in text
+        assert "conda env create" in text
+        assert "    . /workspace\n" in text
 
 
 # =====================================================================
@@ -134,15 +139,15 @@ class TestLockfileHasHashes:
     def test_with_hashes(self, tmp_path: Path) -> None:
         lock = tmp_path / "requirements.lock"
         lock.write_text("numpy==1.26.0 --hash=sha256:abc\n")
-        assert env_mod.lockfile_has_hashes(lock) is True
+        assert lockfile_has_hashes(lock) is True
 
     def test_without_hashes(self, tmp_path: Path) -> None:
         lock = tmp_path / "requirements.txt"
         lock.write_text("numpy==1.26.0\n")
-        assert env_mod.lockfile_has_hashes(lock) is False
+        assert lockfile_has_hashes(lock) is False
 
     def test_missing_file(self, tmp_path: Path) -> None:
-        assert env_mod.lockfile_has_hashes(tmp_path / "nope.lock") is False
+        assert lockfile_has_hashes(tmp_path / "nope.lock") is False
 
 
 class TestEnvironmentHelpers:
@@ -150,64 +155,9 @@ class TestEnvironmentHelpers:
         monkeypatch.setattr(
             env_mod.subprocess,
             "run",
-            lambda *a, **k: _FakeResult(stdout="Python 3.11.0"),
+            lambda *a, **k: _FakeResult(stdout="3.11\n"),
         )
-        assert env_mod.get_python_version() == "Python 3.11.0"
-
-    def test_conda_lock_with_tool(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(env_mod, "_command_exists", lambda cmd: cmd == "conda-lock")
-        monkeypatch.setattr(env_mod.subprocess, "run", lambda *a, **k: _FakeResult())
-        out = env_mod.generate_conda_lock(tmp_path, tmp_path / "conda-lock.yml")
-        assert out == tmp_path / "conda-lock.yml"
-
-    def test_conda_lock_export_fallback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(env_mod, "_command_exists", lambda cmd: False)
-        monkeypatch.setattr(
-            env_mod.subprocess,
-            "run",
-            lambda *a, **k: _FakeResult(stdout="name: base\n"),
-        )
-        out = env_mod.generate_conda_lock(tmp_path, tmp_path / "c.yml")
-        assert "name: base" in out.read_text()
-
-    def test_conda_lock_total_failure(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(env_mod, "_command_exists", lambda cmd: False)
-
-        def _boom(*a: Any, **k: Any) -> None:
-            raise FileNotFoundError
-
-        monkeypatch.setattr(env_mod.subprocess, "run", _boom)
-        out = env_mod.generate_conda_lock(tmp_path, tmp_path / "c.yml")
-        assert "failed" in out.read_text()
-
-    def test_pip_lock_with_pip_compile(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        (tmp_path / "requirements.txt").write_text("numpy\n")
-        monkeypatch.setattr(
-            env_mod, "_command_exists", lambda cmd: cmd == "pip-compile"
-        )
-        monkeypatch.setattr(env_mod.subprocess, "run", lambda *a, **k: _FakeResult())
-        out = env_mod.generate_pip_lock(tmp_path, tmp_path / "requirements.lock")
-        assert out == tmp_path / "requirements.lock"
-
-    def test_pip_lock_freeze_failure(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(env_mod, "_command_exists", lambda cmd: False)
-
-        def _boom(*a: Any, **k: Any) -> None:
-            raise subprocess.CalledProcessError(1, "pip")
-
-        monkeypatch.setattr(env_mod.subprocess, "run", _boom)
-        out = env_mod.generate_pip_lock(tmp_path, tmp_path / "r.lock")
-        assert "failed" in out.read_text()
+        assert env_mod.get_python_version() == "3.11"
 
 
 # =====================================================================
@@ -284,27 +234,6 @@ class TestPublishZenodoOsf:
 
         assert parse_author("") == {"name": ""}
 
-    def test_zenodo_deposit(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from repropack.core import publish as pub
-
-        class _Resp:
-            def __enter__(self) -> _Resp:
-                return self
-
-            def __exit__(self, *a: Any) -> None:
-                return None
-
-            def read(self) -> bytes:
-                return b'{"links": {"html": "https://zenodo.org/deposit/1"}}'
-
-        import urllib.request
-
-        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _Resp())
-        url = pub._zenodo_deposit(self._rpk(tmp_path), "tok", sandbox=True)
-        assert url == "https://zenodo.org/deposit/1"
-
     def test_publish_zenodo_via_token(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -320,7 +249,7 @@ class TestPublishZenodoOsf:
         from repropack.core import publish as pub
 
         monkeypatch.setenv("REPROPACK_OSF_TOKEN", "tok")
-        monkeypatch.setattr(pub, "_osf_create_node", lambda *a, **k: "https://osf/y")
+        monkeypatch.setattr(pub, "_osf_deposit", lambda *a, **k: "https://osf/y")
         result = pub.publish_package(self._rpk(tmp_path), to="osf")
         assert result["url"] == "https://osf/y"
 

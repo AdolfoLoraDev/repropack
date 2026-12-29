@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# Manifest format written by this build (bumped only when the schema changes).
+FORMAT_VERSION = "0.2.0"
+
+# A Debian package name with an optional "=version" pin.
+_APT_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]*(=[A-Za-z0-9.+:~\-]+)?$")
 
 
 class StepType(str, Enum):
@@ -66,6 +73,12 @@ class EnvironmentSpec(BaseModel):
         default=None,
         description="Path to Julia Project.toml (Manifest.toml staged alongside)",
     )
+    julia_manifest: bool = Field(
+        default=False, description="Whether a Manifest.toml ships with the project"
+    )
+    julia_version: str | None = Field(
+        default=None, description="Julia version recorded in Manifest.toml"
+    )
     system_packages: list[str] = Field(
         default_factory=list, description="System packages to install"
     )
@@ -74,8 +87,26 @@ class EnvironmentSpec(BaseModel):
         description="Target container platform for reproducible builds",
     )
     custom_dockerfile: str | None = Field(
-        default=None, description="Custom Dockerfile if available"
+        default=None,
+        description="Project-relative Dockerfile used instead of a generated one",
     )
+
+    @field_validator("base_image")
+    @classmethod
+    def _check_base_image(cls, value: str) -> str:
+        """Reject values that could smuggle extra Dockerfile instructions."""
+        if not value or re.search(r"\s", value):
+            raise ValueError("base_image must be a single image reference")
+        return value
+
+    @field_validator("system_packages")
+    @classmethod
+    def _check_system_packages(cls, value: list[str]) -> list[str]:
+        """Only accept plain apt package names (they end up in a shell command)."""
+        for name in value:
+            if not _APT_RE.match(name):
+                raise ValueError(f"Invalid system package name: {name!r}")
+        return value
 
 
 class Step(BaseModel):
@@ -104,6 +135,21 @@ class Step(BaseModel):
         default_factory=list, description="IDs of previous steps this depends on"
     )
 
+    @field_validator("outputs")
+    @classmethod
+    def _check_outputs(cls, value: list[str]) -> list[str]:
+        """Outputs must stay in the project: they are cleared before a run."""
+        for out in value:
+            posix = PurePosixPath(out)
+            if (
+                not out
+                or posix.is_absolute()
+                or PureWindowsPath(out).drive
+                or ".." in posix.parts
+            ):
+                raise ValueError(f"Output must be a path inside the project: {out!r}")
+        return value
+
     @model_validator(mode="after")
     def _validate_step(self) -> Step:
         """Cross-field validation based on step type."""
@@ -122,7 +168,7 @@ class ReproPackManifest(BaseModel):
     """Full manifest for a reproducible package."""
 
     repropack_version: str = Field(
-        default="0.1.1", description="ReproPack format version"
+        default=FORMAT_VERSION, description="ReproPack format version"
     )
     metadata: Metadata = Field(..., description="Experiment metadata")
     environment: EnvironmentSpec = Field(..., description="Environment specification")
@@ -132,9 +178,27 @@ class ReproPackManifest(BaseModel):
     file_hashes: dict[str, str] = Field(
         default_factory=dict, description="SHA256 hashes of project files"
     )
+    artifact_hashes: dict[str, str] = Field(
+        default_factory=dict,
+        description="SHA256 hashes of generated files (Dockerfile, lockfiles, ...)",
+    )
+    output_hashes: dict[str, str] = Field(
+        default_factory=dict,
+        description="Expected SHA256 of the files produced by the steps",
+    )
     extra: dict[str, Any] = Field(
         default_factory=dict, description="Free-form extra fields"
     )
+
+    @model_validator(mode="after")
+    def _unique_step_ids(self) -> ReproPackManifest:
+        """Duplicate ids would silently drop steps from the execution order."""
+        seen: set[str] = set()
+        for step in self.steps:
+            if step.id in seen:
+                raise ValueError(f"Duplicate step id: '{step.id}'")
+            seen.add(step.id)
+        return self
 
     def to_yaml(self) -> str:
         """Serialize manifest to YAML."""

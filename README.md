@@ -1,35 +1,34 @@
 # ReproPack
 
-[![CI](https://github.com/tu-org/repropack/actions/workflows/ci.yml/badge.svg)](https://github.com/tu-org/repropack/actions/workflows/ci.yml)
+[![CI](https://github.com/AdolfoLoraDev/repropack/actions/workflows/ci.yml/badge.svg)](https://github.com/AdolfoLoraDev/repropack/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
 **ReproPack** is an open-source CLI tool for researchers that turns chaotic project folders into self-contained reproducible packages (`.rpk`).
 
-![Demo GIF](docs/assets/demo.gif)
-
-> **Note:** The GIF above is a placeholder. See [docs/tutorial.md](docs/tutorial.md) for a step-by-step quick-start guide.
-
 ## Key Features
 
-- **Frozen exact environment**: Generates strict Dockerfiles with base image digests and lockfiles.
+- **Frozen environment**: Dockerfiles with base image digests and hash-verified lockfiles of the dependencies your project declares.
 - **W3C PROV provenance graph**: Tracks every step, file, and agent involved in the experiment.
 - **Declarative manifest**: Defines automatic and manual steps in `repropack.yml`.
 - **Single command**: Capture and reproduce complex experiments effortlessly.
 - **Multi-language**: Detects Python, Conda, R (`renv`), Julia, shell, and Makefile targets.
-- **Strict reproduction**: `repropack run --strict` re-hashes declared outputs and fails on any drift.
+- **Strict reproduction**: `repropack run --strict` regenerates the outputs from scratch, compares their hashes and fails on any drift or on anything it cannot verify.
 - **Real base-image digests**: Resolves SHA256 digests via `docker inspect` or Docker Hub API; override with `--base-image`.
 
 ## Installation
 
 ```bash
-pip install repropack
+pip install repropack uv
 ```
+
+`uv` is optional but recommended: it produces hashed lockfiles resolved for the
+container. Docker (or Apptainer) is needed to reproduce in a container.
 
 Or in development mode:
 
 ```bash
-git clone https://github.com/tu-org/repropack.git
+git clone https://github.com/AdolfoLoraDev/repropack.git
 cd repropack
 pip install -e ".[dev]"
 pre-commit install
@@ -40,8 +39,11 @@ pre-commit install
 ### 1. Capture an experiment
 
 ```bash
-repropack capture --project ./my_experiment --output my_experiment.rpk
+repropack capture --project ./my_experiment --output my_experiment.rpk --record
 ```
+
+`--record` runs the steps once, in a scratch copy, and stores the files they
+produce as the expected results.
 
 This generates:
 - `repropack.yml`: Manifest with metadata and reproduction steps.
@@ -52,10 +54,15 @@ This generates:
 ### 2. Reproduce an experiment
 
 ```bash
-repropack run my_experiment.rpk
+repropack run my_experiment.rpk --output results
 ```
 
-Unpacks, builds the Docker image (or reuses cache), and runs steps in order.
+Unpacks, builds the Docker image (or reuses cache), runs the steps in order and
+saves the files they produce to `results/`.
+
+> A package contains commands chosen by its author. Containers limit what they
+> can reach; `--lite` runs them directly on your machine, so use it only with
+> packages you trust.
 
 To verify that the experiment reproduces bit-for-bit, add `--strict`:
 
@@ -63,16 +70,16 @@ To verify that the experiment reproduces bit-for-bit, add `--strict`:
 repropack run my_experiment.rpk --strict
 ```
 
-This re-hashes every file declared in a step's `outputs` and fails if any
-digest differs from the one recorded at capture time.
+This deletes the packaged copies of every declared output, regenerates them and
+fails if any digest differs from the one recorded at capture time.
 
 ### 3. Visualize the provenance graph
 
 ```bash
-repropack graph my_experiment.rpk --format mermaid --output graph.html
+repropack graph my_experiment.rpk --format html --output graph.html
 ```
 
-Supported formats: `dot`, `mermaid`, `png` (requires Graphviz installed).
+Supported formats: `dot`, `mermaid`, `html`, `provxml` and `png` (requires Graphviz).
 
 ## Tutorial
 
@@ -81,16 +88,13 @@ For a hands-on walkthrough from zero to a working `.rpk`, see the **[Quick-Start
 ## Example Manifest (repropack.yml)
 
 ```yaml
-repropack_version: "0.1.1"
 metadata:
   name: "my_experiment"
-  created_at: "2026-05-16T12:00:00Z"
   authors:
     - "Ana Garcia <ana@example.com>"
   description: "Genomic sequence analysis"
-environment:
-  base_image: "python:3.11-slim@sha256:abc123..."
-  python_requirements: "requirements.lock"
+environment:                          # optional: detected when omitted
+  base_image: "python:3.11-slim"      # the digest is resolved for you
   system_packages:
     - "build-essential"
 steps:
@@ -121,6 +125,7 @@ repropack/
 │   ├── run.py                # Reproduction (Docker/Apptainer/lite, --strict, --profile)
 │   ├── manifest.py           # Pydantic YAML manifest
 │   ├── provenance.py         # W3C PROV graph (JSON, PROV-XML, Mermaid, HTML)
+│   ├── install_plan.py       # What to install, shared by both backends
 │   ├── docker_generator.py   # Strict Dockerfile generation
 │   ├── apptainer_generator.py# Apptainer/Singularity .def generation
 │   ├── data.py               # Large-data exclusion & data_manifest.json
@@ -128,7 +133,10 @@ repropack/
 │   ├── publish.py            # CITATION.cff & Zenodo deposition
 │   └── plugins.py            # Exporter plugin API (entry points)
 └── utils/
-    └── environment.py        # Environment detection (pip, conda, poetry, renv, julia)
+    ├── environment.py        # Environment detection (pip, conda, poetry, renv, julia)
+    ├── lockfiles.py          # Lockfile generation (uv, pip-compile, conda-lock)
+    ├── ignore.py             # File selection with gitignore semantics
+    └── files.py              # Hashing, path containment, archive extraction
 ```
 
 ## Documentation
@@ -136,6 +144,15 @@ repropack/
 Full docs are built with MkDocs (`mkdocs serve`). See [`docs/`](docs/) for the
 [command reference](docs/commands.md) and the [plugin API](docs/plugins.md), and
 [`examples/`](examples/) for runnable sample projects.
+
+## Known limitations
+
+- System packages (`apt`) are not pinned to a snapshot, so they can change
+  between builds of the same package.
+- `--record` hashes come from your machine. Floating-point results can differ
+  in the last digits inside the container; round what you write to disk.
+- Without `uv`, `pip-tools` or `conda-lock`, environments are pinned less
+  strictly. `capture` prints a warning saying exactly what is not frozen.
 
 ## Development
 
@@ -145,6 +162,7 @@ Common tasks are automated via the `Makefile`:
 |---------|-------------|
 | `make install` | Install package and pre-commit hooks |
 | `make test` | Run pytest with coverage |
+| `make test-containers` | Reproduce real packages in Docker and Apptainer |
 | `make lint` | Run ruff and mypy |
 | `make format` | Run black and ruff --fix |
 | `make clean` | Remove build artifacts |

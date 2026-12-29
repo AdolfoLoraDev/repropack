@@ -20,14 +20,14 @@ from repropack.core.manifest import (
 )
 from repropack.core.migrate import CURRENT_FORMAT_VERSION, migrate_package
 from repropack.core.run import Reproducer
-from repropack.utils.environment import _load_ignore_files, list_project_files
+from repropack.utils.ignore import list_project_files
 
 
 @pytest.fixture(autouse=True)  # type: ignore[misc]
 def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -37,15 +37,6 @@ def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestIgnoreFiles:
-    def test_load_ignore_files(self, tmp_path: Path) -> None:
-        (tmp_path / ".repropackignore").write_text(
-            "# comment\n\nbuild/\n*.log\n!keep.log\n"
-        )
-        ignore, negate = _load_ignore_files(tmp_path)
-        assert "build" in ignore
-        assert "*.log" in ignore
-        assert "keep.log" in negate
-
     def test_repropackignore_excludes(self, tmp_path: Path) -> None:
         (tmp_path / "main.py").write_text("x\n")
         (tmp_path / "scratch.tmp").write_text("junk\n")
@@ -69,14 +60,6 @@ class TestIgnoreFiles:
         assert "a.log" not in files
         assert "keep.log" in files
 
-    def test_no_ignore_files(self, tmp_path: Path) -> None:
-        assert _load_ignore_files(tmp_path) == ([], [])
-
-    def test_empty_pattern_after_strip_ignored(self, tmp_path: Path) -> None:
-        # A bare "/" collapses to an empty pattern and must be skipped.
-        (tmp_path / ".repropackignore").write_text("/\n")
-        assert _load_ignore_files(tmp_path) == ([], [])
-
 
 # =====================================================================
 # 8. Deterministic environment + platform
@@ -87,9 +70,9 @@ class TestEnvDeterminism:
     def test_dockerfile_has_determinism_env(self) -> None:
         env = EnvironmentSpec(base_image="python:3.11-slim")
         df = generate_dockerfile(env)
-        assert "PYTHONHASHSEED=0" in df
-        assert "TZ=UTC" in df
-        assert "LC_ALL=C.UTF-8" in df
+        assert 'PYTHONHASHSEED="0"' in df
+        assert 'TZ="UTC"' in df
+        assert 'LC_ALL="C.UTF-8"' in df
 
     def test_capture_default_platform(self, tmp_path: Path) -> None:
         project = tmp_path / "p"

@@ -12,8 +12,8 @@ ReproPack. Each folder is a complete experiment.
 ## Try it
 
 ```bash
-# Capture an example into a .rpk
-repropack capture --project examples/python-ml --output python-ml.rpk
+# Capture an example, recording the outputs its steps produce
+repropack capture --project examples/python-ml --output python-ml.rpk --record
 
 # Inspect what was captured
 repropack inspect python-ml.rpk

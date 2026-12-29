@@ -100,6 +100,7 @@ class TestPhysicsFixture:
         step_ids = [s.id for s in make_steps]
         assert "make_build" in step_ids
         assert "make_run" in step_ids
+        assert "make_clean" not in step_ids
 
     def test_detects_pip(self) -> None:
         """Fixture must be detected as pip."""

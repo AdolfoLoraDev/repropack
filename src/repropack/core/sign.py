@@ -3,15 +3,16 @@
 Two mechanisms are provided:
 
 1. **SHA256 attestation** (always available): a small JSON document recording
-   the package digest, size and timestamp. Verifiable offline with no extra
-   tooling.
+   the package digest, size and timestamp. It detects accidental corruption
+   only: anyone able to alter the package can also rewrite the attestation, so
+   it does **not** prove who produced the package.
 2. **cosign signatures** (optional): if `cosign <https://github.com/sigstore/cosign>`_
    is installed, the package can be signed/verified as a blob with sigstore.
+   This is the mechanism to use when authenticity matters.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -19,14 +20,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from repropack.utils.files import sha256_file
+
 ATTESTATION_SUFFIX = ".attestation.json"
-
-
-def _sha256_file(path: Path) -> str:
-    """Compute the SHA256 of a file."""
-    h = hashlib.sha256()
-    h.update(path.read_bytes())
-    return h.hexdigest()
 
 
 def attest_package(rpk_path: Path, output: Path | None = None) -> Path:
@@ -48,7 +44,7 @@ def attest_package(rpk_path: Path, output: Path | None = None) -> Path:
     attestation: dict[str, Any] = {
         "package": rpk_path.name,
         "algorithm": "sha256",
-        "sha256": _sha256_file(rpk_path),
+        "sha256": sha256_file(rpk_path),
         "size_bytes": rpk_path.stat().st_size,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -79,7 +75,7 @@ def verify_attestation(rpk_path: Path, attestation: Path | None = None) -> bool:
 
     data = json.loads(att_path.read_text(encoding="utf-8"))
     expected = data.get("sha256")
-    actual = _sha256_file(rpk_path)
+    actual = sha256_file(rpk_path)
     if actual != expected:
         raise ValueError(
             f"Attestation mismatch for {rpk_path.name}: "
@@ -130,28 +126,43 @@ def sign_with_cosign(rpk_path: Path, key: str | None = None) -> Path:
 def verify_with_cosign(
     rpk_path: Path,
     bundle: Path,
-    key: str,
+    key: str | None = None,
+    identity: str | None = None,
+    issuer: str | None = None,
 ) -> bool:
     """Verify a cosign blob signature bundle.
 
     Args:
         rpk_path: Path to the ``.rpk`` file.
         bundle: Path to the ``.bundle`` produced by :func:`sign_with_cosign`.
-        key: cosign public key path.
+        key: cosign public key path (omit for keyless signatures).
+        identity: Expected signer identity, e.g. an email (keyless).
+        issuer: Expected OIDC issuer URL (keyless).
 
     Returns:
         ``True`` if verification succeeds.
 
     Raises:
         RuntimeError: If cosign is unavailable or verification fails.
+        ValueError: If neither a key nor an identity/issuer pair is given.
     """
+    if key:
+        trust = ["--key", key]
+    elif identity and issuer:
+        trust = [
+            "--certificate-identity",
+            identity,
+            "--certificate-oidc-issuer",
+            issuer,
+        ]
+    else:
+        raise ValueError("Provide a public key, or both an identity and an issuer")
     if not cosign_available():
         raise RuntimeError("cosign is not installed or not in PATH.")
     cmd = [
         "cosign",
         "verify-blob",
-        "--key",
-        key,
+        *trust,
         "--bundle",
         str(bundle),
         str(rpk_path),

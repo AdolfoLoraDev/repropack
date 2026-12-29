@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import tempfile
-import zipfile
 from pathlib import Path
 
 from packaging import version
 
 from repropack.core.capture import write_deterministic_zip
-from repropack.core.manifest import ReproPackManifest
+from repropack.core.manifest import FORMAT_VERSION, ReproPackManifest
+from repropack.utils.files import extract_archive
 
 # The manifest format version this build of ReproPack writes.
-CURRENT_FORMAT_VERSION = "0.1.1"
+CURRENT_FORMAT_VERSION = FORMAT_VERSION
 
 
 def migrate_package(rpk_path: Path, output: Path | None = None) -> dict[str, str]:
@@ -37,9 +37,7 @@ def migrate_package(rpk_path: Path, output: Path | None = None) -> dict[str, str
 
     with tempfile.TemporaryDirectory() as tmp:
         staging = Path(tmp) / "staging"
-        staging.mkdir()
-        with zipfile.ZipFile(rpk_path, "r") as zf:
-            zf.extractall(staging)
+        extract_archive(rpk_path, staging)
 
         manifest = ReproPackManifest.from_file(staging / "repropack.yml")
         old_version = manifest.repropack_version

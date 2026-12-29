@@ -17,7 +17,7 @@ def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Avoid network/docker calls when resolving base-image digests."""
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -85,7 +85,7 @@ class TestFortranSupport:
         project.mkdir()
         (project / "solver.f90").write_text("program p\nend program p\n")
         orch = CaptureOrchestrator(project, tmp_path / "fort.rpk")
-        orch.project_path = project.resolve()
+        orch._select_files()
         assert "gfortran" in orch._infer_system_packages()
 
 

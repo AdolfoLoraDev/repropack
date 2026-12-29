@@ -16,7 +16,7 @@ runner = CliRunner()
 def _no_network_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "repropack.core.capture.get_base_image_digest",
-        lambda img: f"{img}@sha256:fakedigest",
+        lambda img, *_: f"{img}@sha256:fakedigest",
     )
 
 
@@ -223,7 +223,7 @@ class TestValidateBranches:
         rpk = _corrupt_rpk(tmp_path)
         result = runner.invoke(app, ["validate", str(rpk)])
         assert result.exit_code == 1
-        assert "failed" in result.output.lower()
+        assert "mismatch" in result.output.lower()
 
     def test_validate_exception(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -332,7 +332,7 @@ class TestSignVerifyCli:
         rpk.write_bytes(b"tampered")
         result = runner.invoke(app, ["verify", str(rpk)])
         assert result.exit_code == 1
-        assert "failed" in result.output.lower()
+        assert "mismatch" in result.output.lower()
 
     def test_sign_cosign(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         rpk = _capture(tmp_path)
@@ -356,7 +356,7 @@ class TestSignVerifyCli:
         rpk = _capture(tmp_path)
         result = runner.invoke(app, ["verify", str(rpk), "--cosign"])
         assert result.exit_code == 1
-        assert "requires" in result.output
+        assert "Provide a public key" in result.output
 
     def test_verify_cosign_success(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
