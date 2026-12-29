@@ -24,7 +24,9 @@ repropack doctor
 ## 2. Run the test suite (100% line coverage)
 
 ```bash
-pytest            # or: make test
+pytest                      # or: make test
+pytest -m "not network"     # without internet access
+pytest -m docker --no-cov   # real container runs (or: -m apptainer)
 ```
 
 ## 3. Reproduce a shipped example end-to-end
@@ -33,7 +35,7 @@ The repository ships runnable examples under `examples/`.
 
 ```bash
 # Capture the example into a self-contained .rpk
-repropack capture --project examples/python-ml --output python-ml.rpk
+repropack capture --project examples/python-ml --output python-ml.rpk --record
 
 # Inspect what was captured (metadata, environment, steps, file hashes, tree)
 repropack inspect python-ml.rpk
@@ -48,8 +50,8 @@ repropack run python-ml.rpk --lite
 repropack run python-ml.rpk --strict          # requires Docker running
 ```
 
-`--strict` re-hashes the outputs declared by each step and fails if any differ
-from the values recorded at capture time.
+`--strict` deletes the packaged outputs, regenerates them and fails if any
+differs from the values recorded at capture time or cannot be verified.
 
 ## 4. Explore the other commands
 
@@ -57,7 +59,7 @@ from the values recorded at capture time.
 repropack graph python-ml.rpk -f html -o graph.html   # provenance graph
 repropack diff python-ml.rpk python-ml.rpk             # compare two packages
 repropack export python-ml.rpk -e citation -o CITATION.cff
-repropack sign python-ml.rpk                           # SHA256 attestation
+repropack sign python-ml.rpk                           # SHA256 attestation (integrity only)
 repropack verify python-ml.rpk
 ```
 
@@ -72,7 +74,7 @@ so the lockfile reflects the real dependencies (see the note in
 git clone <paper-repo> && cd <paper-repo>
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-repropack capture -p . -o paper.rpk -b python:3.12-slim
+repropack capture -p . -o paper.rpk --record
 repropack run paper.rpk --strict
 ```
 

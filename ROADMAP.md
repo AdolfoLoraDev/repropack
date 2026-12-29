@@ -1,6 +1,6 @@
 # ReproPack Roadmap
 
-**Current version:** 0.1.1 (MVP)
+**Current version:** 0.2.0 (see `CHANGELOG.md`)
 **Last updated:** June 2026
 **Status:** Phases 0–3 complete and all engineering items of Phase 4 done
 (examples, MkDocs docs, exporter plugin API). Multi-language capture
@@ -47,7 +47,7 @@ The foundation is solid, tested, and installable. All items below are complete a
 - [x] Write a **quick-start tutorial** in `docs/tutorial.md`
 - [x] Tag `v0.1.0` and write release notes
 - [x] Publish v0.1.0 to PyPI with `hatchling` build
-- [x] Record a 2-minute GIF demo for the README
+- [ ] Record a 2-minute GIF demo for the README
 
 ---
 

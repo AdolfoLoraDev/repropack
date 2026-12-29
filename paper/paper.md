@@ -30,12 +30,12 @@ dependency lockfile), the ordered reproduction steps as a dependency graph, a
 W3C PROV [@moreau2013prov] provenance graph of agents, activities and entities,
 and SHA256 hashes of every file. A second command, `repropack run`, rebuilds the
 environment and re-executes the steps in a container (Docker or Apptainer) or
-directly on the host, and `--strict` mode re-hashes the declared outputs to
-verify that the results reproduce bit-for-bit. The package is built
+directly on the host, and `--strict` mode regenerates the declared outputs and
+compares their hashes to verify that the results reproduce bit-for-bit. The package is built
 deterministically (stable ordering and timestamps, honouring
-`SOURCE_DATE_EPOCH`), can be cryptographically signed (sigstore `cosign` or a
-SHA256 attestation), and includes helpers to publish a citable record (a
-`CITATION.cff` and deposition to Zenodo/OSF).
+`SOURCE_DATE_EPOCH`), can be cryptographically signed with sigstore `cosign` (or
+accompanied by a SHA256 attestation that detects corruption), and includes helpers to publish a citable record (a
+`CITATION.cff` and upload to a Zenodo draft or an OSF project).
 
 # Statement of need
 

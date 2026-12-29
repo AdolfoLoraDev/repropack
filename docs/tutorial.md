@@ -4,7 +4,7 @@ This tutorial walks you through capturing and reproducing your first experiment 
 
 ## Prerequisites
 
-- Python 3.10, 3.11 or 3.12
+- Python 3.10 or newer
 - Docker installed (for reproduction)
 
 ## Install ReproPack
@@ -35,10 +35,11 @@ Create `train.py`:
 ```python
 # train.py
 import json
-from datetime import datetime
+from pathlib import Path
 
 print("Training model...")
-metrics = {"auc": 0.92, "timestamp": datetime.utcnow().isoformat()}
+metrics = {"auc": 0.92}  # no timestamps: they would never reproduce
+Path("results").mkdir(exist_ok=True)
 with open("results/metrics.json", "w") as f:
     json.dump(metrics, f)
 print("Done! Results saved to results/metrics.json")
@@ -50,18 +51,13 @@ Create `requirements.txt`:
 numpy>=1.24.0
 ```
 
-Create the results directory:
-
-```bash
-mkdir results
-```
-
 ## Step 2: Capture the experiment
 
 From inside `my_experiment`, run:
 
 ```bash
-repropack capture --project . --output ../my_experiment.rpk
+pip install -r requirements.txt
+repropack capture --project . --output ../my_experiment.rpk --record
 ```
 
 ReproPack will:
@@ -93,7 +89,7 @@ You should see:
 Run:
 
 ```bash
-repropack run my_experiment.rpk
+repropack run my_experiment.rpk --strict --output results
 ```
 
 ReproPack will:
@@ -102,6 +98,7 @@ ReproPack will:
 2. Build the Docker image.
 3. Execute automatic steps in order.
 4. Prompt you for any manual steps.
+5. Check that the results are identical to yours and save them to `results/`.
 
 Use `--skip-manual` to bypass manual steps:
 
@@ -117,7 +114,7 @@ Generate a Mermaid diagram:
 repropack graph my_experiment.rpk --format mermaid --output graph.mmd
 ```
 
-Or a self-contained HTML page:
+Or an interactive HTML page:
 
 ```bash
 repropack graph my_experiment.rpk --format html --output graph.html
@@ -128,5 +125,5 @@ Open `graph.html` in your browser to explore the provenance graph.
 ## Next steps
 
 - Edit `repropack.yml` to add manual steps or custom metadata.
-- Share `.rpk` files with collaborators for guaranteed reproducibility.
+- Share `.rpk` files with collaborators so they can verify your results.
 - Check the CLI help with `repropack --help`.

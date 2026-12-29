@@ -29,6 +29,11 @@ Run the full test suite with:
 pytest -v --cov=src/repropack --cov-report=term-missing
 ```
 
+Tests that need internet access or a container runtime are marked `network`,
+`docker` and `apptainer`; select them with, for example,
+`pytest -m docker --no-cov`. Changes to the container backends must be verified
+with real builds, not only with mocks.
+
 - All new code must include unit tests.
 - Tests must be independent and not depend on system state (use tmp_path, mocks, etc.).
 - If you add integration functionality, document the environment requirements.

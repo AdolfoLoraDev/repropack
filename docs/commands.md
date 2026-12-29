@@ -20,6 +20,7 @@ repropack capture --project ./exp --output exp.rpk [options]
 | `--data-ref` | Declare an external dataset as `path=source` (repeatable). |
 | `--allow-secrets` | Keep files flagged as secrets (excluded by default). |
 | `--platform` | Target container platform (default `linux/amd64`). |
+| `--record` | Run the steps now, in a scratch copy, and store the files they produce as the expected outputs. |
 
 A `.repropackignore` or `.gitignore` at the project root is honoured (with `!`
 negations); see also `repropack doctor` for environment diagnostics and
@@ -30,31 +31,50 @@ description, base image and system packages take precedence over
 auto-inference. Capture also records Git provenance (commit/branch/remote/dirty)
 and, with `SOURCE_DATE_EPOCH` set, produces byte-identical `.rpk` archives.
 
-!!! important "Capture from your project's environment"
-    When `pip-compile` (pip-tools) is not available, ReproPack falls back to
-    `pip freeze`, which captures **whatever environment is currently active** —
-    not the project's declared dependencies. Always run `repropack capture` from
-    inside the project's own virtual environment so the lockfile reflects the
-    real dependencies:
+Files ignored by Git are left out, except those a step declares as `inputs`.
 
-    ```bash
-    python -m venv .venv && source .venv/bin/activate
-    pip install -r requirements.txt        # the project's deps
-    repropack capture -p . -o experiment.rpk
-    ```
+### How dependencies are frozen
 
-    Install `pip-tools` in that environment to get a hashed lockfile (which then
-    enables strict, `--require-hashes` installs inside the container).
+ReproPack locks what the project *declares*, using the first option available:
+
+1. A lock the project already has: `requirements.lock`, `uv.lock`, `poetry.lock`
+   or `conda-lock.yml`.
+2. `uv` (recommended) or `pip-compile`: hashed lock, constrained to the versions
+   installed in the project's environment. Only `uv` resolves for the
+   container's platform and Python version.
+3. The installed versions of the declared dependencies, without hashes.
+
+!!! important "Activate the project's environment"
+    The versions come from the active virtualenv or Conda environment, or from
+    `.venv/` in the project. A dependency that is not installed there is locked
+    to its latest release, and `capture` warns about it.
+
+### Writing `repropack.yml`
+
+Only `steps` is needed; everything else is detected when omitted:
+
+```yaml
+steps:
+  - id: fit
+    type: automatic
+    command: python fit.py
+    inputs: ["data/raw.csv"]
+    outputs: ["results/"]
+environment:
+  python_requirements: "requirements-paper.txt"  # lock this file
+  custom_dockerfile: "docker/Dockerfile"         # or bring your own image
+```
+
+Declared outputs are **deleted before a run** (in the unpacked copy, never in
+your project), so a step that fails to write them cannot go unnoticed. A file
+that a step updates in place must be listed in both `inputs` and `outputs`.
 
 ## Known limitations
 
-- **Apptainer `%files` and spaces.** The generated `Dockerfile` handles
-  filenames containing spaces (exec-form `COPY`), but the Apptainer `.def`
-  `%files` section does not support quoting; projects with spaces in file names
-  should prefer the Docker backend.
-- **`pip freeze` fallback.** Without `pip-compile`, lockfiles carry no hashes,
-  so the container install is a plain `pip install -r` (still pinned, but not
-  hash-verified). See the note above.
+- **System packages.** `apt` packages are not pinned to a snapshot.
+- **Floating point.** `--record` runs on your machine, and results may differ
+  in the last digits inside the container. Round what you write to disk.
+- **Unlocked Julia projects.** Without `Manifest.toml`, versions are not frozen.
 
 ## `repropack run`
 
@@ -66,7 +86,9 @@ Reproduce a `.rpk` package.
 | `--skip-manual` | Skip manual steps. |
 | `--lite` | Run directly on the host (no container). |
 | `--no-cache` | Disable Docker build cache. |
-| `--strict` | Re-hash declared outputs and fail on drift. |
+| `--strict` | Regenerate the declared outputs and fail if any differs or cannot be verified. |
+| `--output, -o` | Save every file the steps produce to this (empty) directory. Without it, results are discarded. |
+| `--offline` | Run the steps without network access (Docker only). |
 | `--container, -c` | `auto` (Docker, fallback Apptainer), `docker`, `apptainer`. |
 | `--profile` | Record per-step timing to `reproduction-profile.json`. |
 | `--fetch-data` | Download external datasets from `data_manifest.json` first. |
@@ -92,7 +114,7 @@ Render the provenance graph.
 repropack graph exp.rpk --format mermaid --output graph.mmd
 ```
 
-Formats: `dot`, `mermaid`, `html` (interactive pan/zoom), `png`, `provxml`.
+Formats: `dot`, `mermaid`, `html` (interactive pan/zoom; needs network access to load Mermaid), `png`, `provxml`.
 
 ## `repropack diff`
 
@@ -113,7 +135,9 @@ repropack export exp.rpk -e citation -o CITATION.cff
 
 ## `repropack publish`
 
-Generate `CITATION.cff` and optionally deposit to Zenodo or the OSF.
+Generate `CITATION.cff` and optionally upload the package to Zenodo (as a draft
+that you review and publish) or to a new private OSF project. An existing
+`CITATION.cff` is left alone; `<package>.CITATION.cff` is written instead.
 
 ```bash
 repropack publish exp.rpk --to citation
@@ -130,5 +154,9 @@ written next to the package; with `--cosign` a sigstore signature is used.
 repropack sign exp.rpk                 # writes exp.rpk.attestation.json
 repropack verify exp.rpk               # checks the attestation
 repropack sign exp.rpk --cosign --key cosign.key
-repropack verify exp.rpk --cosign --bundle exp.rpk.bundle --key cosign.pub
+repropack verify exp.rpk --cosign --key cosign.pub
+repropack verify exp.rpk --cosign --identity me@uni.edu --issuer https://github.com/login/oauth
 ```
+
+The plain attestation only detects corruption: whoever can change the package
+can also rewrite it. Use `--cosign` when you need to prove authorship.
